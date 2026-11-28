@@ -1264,7 +1264,7 @@ mod tests {
     #[test]
     fn a_unit_without_text_links_the_last_builds_object() {
         use super::{CcError, UnitIn};
-        let Ok(spec) = super::spec_for(crate::protocol::host_triple()) else { return };
+        let spec = match super::spec_for(crate::protocol::host_triple()) { Ok(spec) => spec, Err(reason) => { eprintln!("SKIP {}:{}: {reason}", module_path!(), line!()); return; } };
         let root = std::env::temp_dir().join(format!("lust-cc-memo-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let cache = crate::driver::cache::Cache::at(&root.join("cache"));
@@ -1296,7 +1296,7 @@ mod tests {
     #[test]
     fn a_streamed_build_links_what_build_links() {
         use super::UnitIn;
-        let Ok(spec) = super::spec_for(crate::protocol::host_triple()) else { return };
+        let spec = match super::spec_for(crate::protocol::host_triple()) { Ok(spec) => spec, Err(reason) => { eprintln!("SKIP {}:{}: {reason}", module_path!(), line!()); return; } };
         let root = std::env::temp_dir().join(format!("lust-cc-stream-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let main = "int f(void);\nint g(void);\nint main(void) {\n  return f() + g();\n}\n";
@@ -1309,7 +1309,7 @@ mod tests {
         let streamed = crate::driver::cache::Cache::at(&root.join("c2"));
         let only_g = "int g(void);\nint main(void) {\n  return g();\n}\n";
         super::build(&[UnitIn::text("u0", only_g.into()), UnitIn::text("u2", g.into())], &spec, &root.join("x"), false, Some(&streamed), &root.join("w0")).unwrap();
-        let Some(stream) = super::Stream::start(&spec.triple, false, Some(crate::driver::cache::Cache::at(&root.join("c2"))), root.join("w2")) else { return };
+        let stream = super::Stream::start(&spec.triple, false, Some(crate::driver::cache::Cache::at(&root.join("c2"))), root.join("w2")).expect("host compiler must start a stream after spec_for succeeds");
         stream.add("u1", f);
         stream.add("u2", g);
         let r = super::build_with(&units(), &spec, &root.join("b"), false, Some(&streamed), &root.join("w2"), Some(stream)).unwrap();
@@ -1324,7 +1324,7 @@ mod tests {
     #[test]
     fn a_fingerprint_finds_its_object_under_a_new_name() {
         use super::UnitIn;
-        let Ok(spec) = super::spec_for(crate::protocol::host_triple()) else { return };
+        let spec = match super::spec_for(crate::protocol::host_triple()) { Ok(spec) => spec, Err(reason) => { eprintln!("SKIP {}:{}: {reason}", module_path!(), line!()); return; } };
         let root = std::env::temp_dir().join(format!("lust-cc-rename-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let cache = crate::driver::cache::Cache::at(&root.join("cache"));
@@ -1347,7 +1347,7 @@ mod tests {
     #[test]
     fn memo_misses_agrees_with_build() {
         use super::{CcError, UnitIn};
-        let Ok(spec) = super::spec_for(crate::protocol::host_triple()) else { return };
+        let spec = match super::spec_for(crate::protocol::host_triple()) { Ok(spec) => spec, Err(reason) => { eprintln!("SKIP {}:{}: {reason}", module_path!(), line!()); return; } };
         let root = std::env::temp_dir().join(format!("lust-cc-misses-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let cache = crate::driver::cache::Cache::at(&root.join("cache"));
@@ -1376,7 +1376,7 @@ mod tests {
     /// the same object path must not write through the link into the cache entry.
     #[test]
     fn a_compile_never_writes_through_a_linked_cache_entry() {
-        let Ok(spec) = super::spec_for(crate::protocol::host_triple()) else { return };
+        let spec = match super::spec_for(crate::protocol::host_triple()) { Ok(spec) => spec, Err(reason) => { eprintln!("SKIP {}:{}: {reason}", module_path!(), line!()); return; } };
         let root = std::env::temp_dir().join(format!("lust-cc-link-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let cache = crate::driver::cache::Cache::at(&root.join("cache"));
@@ -1432,6 +1432,7 @@ mod tests {
     #[test]
     fn direct_clang_gives_zig_cc_code() {
         if !super::on_path("zig") {
+            eprintln!("SKIP {}:{}: requires zig on PATH", module_path!(), line!());
             return;
         }
         let dir = std::env::temp_dir().join(format!("lust-direct-cc-test-{}", std::process::id()));
@@ -1466,6 +1467,7 @@ mod tests {
     #[test]
     fn a_kept_preprocessed_text_misses_on_a_changed_define_or_header() {
         if !super::on_path("cc") {
+            eprintln!("SKIP {}:{}: requires cc on PATH", module_path!(), line!());
             return;
         }
         let dir = std::env::temp_dir().join(format!("lust-pre-kept-test-{}", std::process::id()));
@@ -1493,6 +1495,7 @@ mod tests {
     #[test]
     fn a_kept_preprocessed_text_misses_under_another_build_time() {
         if !super::on_path("cc") {
+            eprintln!("SKIP {}:{}: requires cc on PATH", module_path!(), line!());
             return;
         }
         let dir = std::env::temp_dir().join(format!("lust-pre-epoch-test-{}", std::process::id()));
@@ -1528,8 +1531,9 @@ mod tests {
     /// `__TIME__` in it must not be the clock's, or the unit misses the cache every second.
     #[test]
     fn the_preprocessor_sees_a_fixed_build_time() {
-        let Ok(spec) = super::spec_for(crate::protocol::host_triple()) else { return };
+        let spec = match super::spec_for(crate::protocol::host_triple()) { Ok(spec) => spec, Err(reason) => { eprintln!("SKIP {}:{}: {reason}", module_path!(), line!()); return; } };
         if std::env::var_os("SOURCE_DATE_EPOCH").is_some() {
+            eprintln!("SKIP default build-time test: SOURCE_DATE_EPOCH already set by the caller");
             return;
         }
         let text = "#include <stddef.h>\nconst char *built = __DATE__ \" \" __TIME__;\n";
@@ -1543,9 +1547,10 @@ mod tests {
     #[test]
     fn an_llvm_unit_whose_c_changes_compiles_again_under_zig() {
         if !super::on_path("zig") {
+            eprintln!("SKIP {}:{}: requires zig on PATH", module_path!(), line!());
             return;
         }
-        let Ok(spec) = super::spec_for(crate::protocol::host_triple()) else { return };
+        let spec = match super::spec_for(crate::protocol::host_triple()) { Ok(spec) => spec, Err(reason) => { eprintln!("SKIP {}:{}: {reason}", module_path!(), line!()); return; } };
         let dir = std::env::temp_dir().join(format!("lust-zig-cache-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

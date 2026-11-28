@@ -27,9 +27,13 @@ def main():
         # text mode would turn the CRLF gap into CR CR LF.
         names = ['include_str', 'include_bytes', 'include', 'env', 'option_env']
         gaps = [' ', '\n', '\r\n', '/* gap */', '// gap\n']
+        forms = [(str(index), gap, '', '') for index, gap in enumerate(gaps)]
+        # A shebang is discarded by Rust's lexer. Quotes there must not hide
+        # a real macro in the body by looking like a multi-line raw string.
+        forms.append(('shebang', '', '#!/r#"\n', ' // "# //\n'))
         for name in names:
-            for index, gap in enumerate(gaps):
-                case = base / f'{name}-{index}'
+            for label, gap, prefix, suffix_text in forms:
+                case = base / f'{name}-{label}'
                 case.mkdir()
                 env['LUST_CACHE_DIR'] = str(case / 'cache')
                 argument = 'CRAB_CACHE_INPUT_TEST' if 'env' in name else 'input.txt'
@@ -39,7 +43,7 @@ def main():
                 if name == 'include_bytes':
                     expr += '[0]'
                 source = case / 'main.rs'
-                source.write_bytes(f'fn main() {{ println!("{{}}", {expr}); }}\n'.encode())
+                source.write_bytes(f'{prefix}fn main() {{ println!("{{}}", {expr});{suffix_text} }}\n'.encode())
                 cached, oracle = case / ('cached' + suffix), case / ('oracle' + suffix)
                 for value in ['first', 'second']:
                     payload = f'"{value}"' if name == 'include' else value
@@ -49,7 +53,7 @@ def main():
                     run(['rustc', '--edition=2024', str(source), '-o', str(oracle)], env)
                     actual, expected = run([str(cached)], env), run([str(oracle)], env)
                     assert actual == expected, (name, gap, value, actual, expected)
-    print(f'ok: {len(names) * len(gaps) * 2} cached builds match rustc after external-input changes')
+    print(f'ok: {len(names) * len(forms) * 2} cached builds match rustc after external-input changes')
 
 
 if __name__ == '__main__':

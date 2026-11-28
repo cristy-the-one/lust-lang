@@ -853,6 +853,16 @@ fn bidi_in(src: &str, start: usize, end: usize, what: &str, file: FileId, base: 
     ))
 }
 
+/// End of a byte-zero shebang, or zero for ordinary source / an inner attribute.
+/// Shared with source scans so discarded header text cannot hide real tokens.
+pub(crate) fn shebang_end(b: &[u8]) -> usize {
+    if b.get(..2) != Some(b"#!") { return 0; }
+    let mut j = 2;
+    while matches!(b.get(j), Some(b' ' | b'\t')) { j += 1; }
+    if b.get(j) == Some(&b'[') { return 0; }
+    b.iter().position(|&c| c == b'\n').unwrap_or(b.len())
+}
+
 pub fn lex(src: &str, file: FileId, base: u32, interner: &Interner) -> Result<Lexed, Diag> {
     let b = src.as_bytes();
     let mut tokens = Vec::with_capacity(src.len() / 4);
@@ -874,21 +884,8 @@ pub fn lex(src: &str, file: FileId, base: u32, interner: &Interner) -> Result<Le
             "Rewrite the name in NFC form (use precomposed characters), or use an ASCII name.",
         )
     };
-    // A shebang line (`#!/usr/bin/env ...`) at the very start of a file is
-    // skipped, as in rustc. `#!` followed (after spaces) by `[` is an inner
-    // attribute, not a shebang. Only a file's first bytes qualify: `base`
-    // is zero exactly for a whole file, not for a chunk of one.
-    if base == 0 && b.get(..2) == Some(b"#!") {
-        let mut j = 2;
-        while matches!(b.get(j), Some(b' ' | b'\t')) {
-            j += 1;
-        }
-        if b.get(j) != Some(&b'[') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-        }
-    }
+    // Chunks do not start a new file: only byte zero can carry a shebang.
+    if base == 0 { i = shebang_end(b); }
     while i < b.len() {
         let c = b[i];
         let start = i;

@@ -462,7 +462,7 @@ fn skip_number(src: &str, i: usize) -> usize {
 /// cannot be classified. The caller treats that as a read.
 fn outside_macro(src: &str) -> Option<bool> {
     let b = src.as_bytes();
-    let mut i = 0;
+    let mut i = crate::lexer::shebang_end(b);
     // `.name` is a field, not a macro path. `..name!` is a range end and is a use.
     let mut field = false;
     while i < b.len() {
@@ -862,6 +862,10 @@ mod tests {
         assert!(src_reads_outside(b"fn main() { let _ = \"/*\"; include!(\"f\"); }"));
         assert!(src_reads_outside(br##"fn main() { let _ = r#" // "#; include_str!("f"); }"##));
         assert!(src_reads_outside(b"fn main() { let _ = 0..env!(\"N\"); }"));
+        assert!(src_reads_outside(br##"#!/r#"
+fn main() { println!("{}", env!("X")); // "# //
+}
+"##));
         assert!(!src_reads_outside(b"fn main() { println!(\"hello\"); }"));
     }
 
@@ -870,6 +874,7 @@ mod tests {
     #[test]
     fn outside_input_guard_ignores_non_invocations() {
         let negatives = [
+            "#!/env!\nfn main() { println!(\"hello\"); }",
             "fn main() { std::env::args(); }",
             "fn main() { let environment = 1; }",
             "fn main() { // include\n println!(\"hi\"); }",

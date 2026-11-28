@@ -235,13 +235,313 @@ fn forget_used(dir: &Path) {
     }
 }
 
-/// True when the source mentions a macro whose result depends on data
-/// outside the source bytes (`env!`, `option_env!`, the `include!`
-/// family): such a request never enters this cache, since its key
-/// cannot see env vars or included files (added for W-MACRO).
+/// True when the root source invokes a macro whose result depends on data
+/// outside the source bytes (`env!`, `option_env!`, `include!`,
+/// `include_str!`, `include_bytes!`). The whole-request key cannot see env
+/// vars or included files, so the request never enters this cache.
+///
+/// A use is an identifier of exactly one of those names, including after a
+/// `::` path. rustc treats a raw identifier as that name (`r#env!` runs
+/// `env!`, and the same for the other four), so `r#` is recognised. Between
+/// the name and `!` only whitespace and non-doc comments may appear, which
+/// is what rustc skips there. A doc comment is a token, not trivia: `env`
+/// then `///` then `!` does not run the macro. `!=` is one operator, not a
+/// macro bang. Letters inside a longer identifier, a comment, or a string
+/// are not a use, and neither is `std::env::args` (the segment is not
+/// followed by `!`).
+///
+/// False positives that remain only skip this cache:
+/// - any path whose last segment is one of those names and is followed by
+///   `!`, even when it is not the standard macro (a user macro, `crate::env!`)
+///   or rustc will not expand it (`#[cfg]`, `macro_rules!` text), and even
+///   when the `!` is not a delimiter;
+/// - a source the scan cannot finish: invalid UTF-8, or an unterminated
+///   string, raw string, character literal, or block comment.
 fn src_reads_outside(src: &[u8]) -> bool {
-    const NEEDLES: &[&[u8]] = &[b"env!", b"option_env!", b"include!", b"include_str!", b"include_bytes!"];
-    NEEDLES.iter().any(|n| src.windows(n.len()).any(|w| w == *n))
+    let Ok(text) = std::str::from_utf8(src) else {
+        return true;
+    };
+    outside_macro(text).unwrap_or(true)
+}
+
+fn is_outside_name(name: &str) -> bool {
+    matches!(name, "env" | "option_env" | "include" | "include_str" | "include_bytes")
+}
+
+/// Byte length of rustc's Pattern_White_Space at `i`, if any.
+fn rust_whitespace(src: &str, i: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    let c = *b.get(i)?;
+    if c.is_ascii_whitespace() || c == b'\x0b' {
+        return Some(1);
+    }
+    let rest = &b[i..];
+    if rest.starts_with(&[0xC2, 0x85]) {
+        return Some(2);
+    }
+    if rest.starts_with(&[0xE2, 0x80, 0x8E])
+        || rest.starts_with(&[0xE2, 0x80, 0x8F])
+        || rest.starts_with(&[0xE2, 0x80, 0xA8])
+        || rest.starts_with(&[0xE2, 0x80, 0xA9])
+    {
+        return Some(3);
+    }
+    None
+}
+
+/// Skips a `//` or `/*` comment at `i`. The bool is whether it is a doc comment.
+fn skip_comment(src: &str, i: usize) -> Option<(usize, bool)> {
+    let b = src.as_bytes();
+    if b.get(i + 1) == Some(&b'/') {
+        let doc = b.get(i + 2) == Some(&b'!') || (b.get(i + 2) == Some(&b'/') && b.get(i + 3) != Some(&b'/'));
+        let mut j = i + 2;
+        while j < b.len() && b[j] != b'\n' {
+            j += 1;
+        }
+        return Some((j, doc));
+    }
+    let mut j = i;
+    let mut depth = 0;
+    while j < b.len() {
+        if b[j] == b'/' && b.get(j + 1) == Some(&b'*') {
+            depth += 1;
+            j += 2;
+        } else if b[j] == b'*' && b.get(j + 1) == Some(&b'/') {
+            depth -= 1;
+            j += 2;
+            if depth == 0 {
+                let inner = b.get(i + 2) == Some(&b'!');
+                let outer = b.get(i + 2) == Some(&b'*') && b.get(i + 3) != Some(&b'*') && &b[i..j] != b"/**/";
+                let doc = (inner || outer) && j >= i + 5;
+                return Some((j, doc));
+            }
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+/// True when trivia from `i` reaches a macro `!` (not the `!=` operator).
+fn trivia_then_bang(src: &str, mut i: usize) -> Option<bool> {
+    let b = src.as_bytes();
+    loop {
+        if let Some(n) = rust_whitespace(src, i) {
+            i += n;
+            continue;
+        }
+        if b.get(i) == Some(&b'/') && matches!(b.get(i + 1), Some(&b'/') | Some(&b'*')) {
+            let (j, doc) = skip_comment(src, i)?;
+            if doc {
+                return Some(false);
+            }
+            i = j;
+            continue;
+        }
+        break;
+    }
+    Some(b.get(i) == Some(&b'!') && b.get(i + 1) != Some(&b'='))
+}
+
+fn raw_hashes(b: &[u8], i: usize) -> Option<usize> {
+    let mut hashes = 0;
+    while b.get(i + hashes) == Some(&b'#') {
+        hashes += 1;
+    }
+    (b.get(i + hashes) == Some(&b'"')).then_some(hashes)
+}
+
+fn skip_cooked_string(b: &[u8], mut i: usize) -> Option<usize> {
+    i += 1;
+    while i < b.len() {
+        match b[i] {
+            b'"' => return Some(i + 1),
+            b'\\' => {
+                i += 1;
+                if i >= b.len() {
+                    return None;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_raw_string(b: &[u8], mut i: usize, hashes: usize) -> Option<usize> {
+    i += 1;
+    while i < b.len() {
+        if b[i] == b'"' && (0..hashes).all(|k| b.get(i + 1 + k) == Some(&b'#')) {
+            return Some(i + 1 + hashes);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_one_char(src: &str, i: usize) -> Option<usize> {
+    src[i..].chars().next().map(|c| i + c.len_utf8())
+}
+
+/// `i` is at the opening `'`. A lifetime (`'env`, `'r#fn`) is not a char and not a macro.
+fn skip_char_or_lifetime(src: &str, i: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    if crate::lexer::is_ident_start_at(src, b, i + 1) {
+        let mut j = i + 1;
+        crate::lexer::scan_ident_tail(src, b, &mut j);
+        if &src[i + 1..j] == "r" && b.get(j) == Some(&b'#') && crate::lexer::is_ident_start_at(src, b, j + 1) {
+            j += 1;
+            crate::lexer::scan_ident_tail(src, b, &mut j);
+            return Some(j);
+        }
+        if b.get(j) != Some(&b'\'') {
+            return Some(j);
+        }
+        return Some(j + 1);
+    }
+    let mut j = i + 1;
+    if b.get(j) == Some(&b'\\') {
+        j += 1;
+        if b.get(j) == Some(&b'x') {
+            j += 3;
+        } else if b.get(j) == Some(&b'u') && b.get(j + 1) == Some(&b'{') {
+            j += 2;
+            while j < b.len() && b[j] != b'}' {
+                j += 1;
+            }
+            j += 1;
+        } else {
+            j = skip_one_char(src, j)?;
+        }
+    } else {
+        j = skip_one_char(src, j)?;
+    }
+    if b.get(j) != Some(&b'\'') {
+        return None;
+    }
+    Some(j + 1)
+}
+
+/// Consumes a numeric literal, including its suffix, so `0xenv` is not the `env` macro.
+fn skip_number(src: &str, i: usize) -> usize {
+    let b = src.as_bytes();
+    let mut j = i;
+    let hex = b.get(j) == Some(&b'0') && matches!(b.get(j + 1), Some(b'x' | b'X'));
+    if b.get(j) == Some(&b'0') && matches!(b.get(j + 1), Some(b'x' | b'X' | b'o' | b'O' | b'b' | b'B')) {
+        j += 2;
+    }
+    while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'_' || (hex && b[j].is_ascii_hexdigit())) {
+        j += 1;
+    }
+    if !hex && b.get(j) == Some(&b'.') && b.get(j + 1).is_some_and(|c| c.is_ascii_digit()) {
+        j += 1;
+        while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'_') {
+            j += 1;
+        }
+    }
+    if !hex && matches!(b.get(j), Some(b'e' | b'E')) {
+        let mut k = j + 1;
+        if matches!(b.get(k), Some(b'+' | b'-')) {
+            k += 1;
+        }
+        if b.get(k).is_some_and(|c| c.is_ascii_digit()) {
+            j = k;
+            while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'_') {
+                j += 1;
+            }
+        }
+    }
+    if crate::lexer::is_ident_start_at(src, b, j) {
+        crate::lexer::scan_ident_tail(src, b, &mut j);
+    }
+    j
+}
+
+/// `None` when a literal or comment does not end and the rest of the file
+/// cannot be classified. The caller treats that as a read.
+fn outside_macro(src: &str) -> Option<bool> {
+    let b = src.as_bytes();
+    let mut i = crate::lexer::shebang_end(b);
+    // `.name` is a field, not a macro path. `..name!` is a range end and is a use.
+    let mut field = false;
+    while i < b.len() {
+        if let Some(n) = rust_whitespace(src, i) {
+            i += n;
+            continue;
+        }
+        if b[i] == b'/' && matches!(b.get(i + 1), Some(&b'/') | Some(&b'*')) {
+            i = skip_comment(src, i)?.0;
+            continue;
+        }
+        if b[i] == b'"' {
+            i = skip_cooked_string(b, i)?;
+            field = false;
+            continue;
+        }
+        if b[i] == b'\'' {
+            i = skip_char_or_lifetime(src, i)?;
+            field = false;
+            continue;
+        }
+        if b[i].is_ascii_digit() {
+            i = skip_number(src, i);
+            field = false;
+            continue;
+        }
+        if crate::lexer::is_ident_start_at(src, b, i) {
+            let start = i;
+            crate::lexer::scan_ident_tail(src, b, &mut i);
+            let word = &src[start..i];
+            if let Some(hashes) = raw_hashes(b, i)
+                && matches!(word, "r" | "br" | "cr")
+            {
+                i = skip_raw_string(b, i + hashes, hashes)?;
+                field = false;
+                continue;
+            }
+            if (word == "b" || word == "c") && b.get(i) == Some(&b'"') {
+                i = skip_cooked_string(b, i)?;
+                field = false;
+                continue;
+            }
+            if word == "b" && b.get(i) == Some(&b'\'') {
+                i = skip_char_or_lifetime(src, i)?;
+                field = false;
+                continue;
+            }
+            let name = if word == "r" && b.get(i) == Some(&b'#') && crate::lexer::is_ident_start_at(src, b, i + 1) {
+                i += 1;
+                let name_at = i;
+                crate::lexer::scan_ident_tail(src, b, &mut i);
+                &src[name_at..i]
+            } else {
+                word
+            };
+            if !field && is_outside_name(name) && trivia_then_bang(src, i)? {
+                return Some(true);
+            }
+            field = false;
+            continue;
+        }
+        // `..` and `..=` are range tokens. Only a single `.` makes the next name a field.
+        if b[i] == b'.' && b.get(i + 1) == Some(&b'.') {
+            i += 2;
+            if b.get(i) == Some(&b'=') {
+                i += 1;
+            }
+            field = false;
+            continue;
+        }
+        if b[i] == b'.' {
+            field = true;
+            i += 1;
+            continue;
+        }
+        field = false;
+        i = skip_one_char(src, i)?;
+    }
+    Some(false)
 }
 
 impl Cache {
@@ -313,7 +613,12 @@ impl Cache {
     }
 
     fn note_used(&self, name: String) {
-        USED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(self.dir.clone()).or_default().insert(name);
+        USED.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .entry(self.dir.clone())
+            .or_default()
+            .insert(name);
     }
 
     /// The size-cap eviction of a build that stored unit objects, run once after them.
@@ -524,6 +829,82 @@ mod tests {
     use super::*;
     use crate::protocol::SessionKey;
 
+    #[test]
+    fn outside_input_macros_allow_trivia_before_bang() {
+        for name in ["env", "option_env", "include", "include_str", "include_bytes"] {
+            for gap in [
+                "",
+                " ",
+                "\t",
+                "\n",
+                "\r\n",
+                " \t\r\n ",
+                "\u{000B}",
+                "\u{200E}",
+                "/* gap */",
+                "/* outer /* inner */ still */",
+                "// gap\n",
+                "// gap\r\n",
+                " /* a */ // b\n\t ",
+            ] {
+                let src = format!("fn main() {{ {name}{gap}!(\"input\"); }}");
+                assert!(src_reads_outside(src.as_bytes()), "{src}");
+                for path in ["std::", "core::", "::"] {
+                    let src = format!("fn main() {{ {path}{name}{gap}!(\"input\"); }}");
+                    assert!(src_reads_outside(src.as_bytes()), "{src}");
+                }
+                // rustc treats `r#name` as the identifier `name`, so `r#env!` is `env!`.
+                let src = format!("fn main() {{ r#{name}{gap}!(\"input\"); }}");
+                assert!(src_reads_outside(src.as_bytes()), "{src}");
+            }
+        }
+        assert!(src_reads_outside(b"fn main() { let _ = \"//\"; env!(\"X\"); }"));
+        assert!(src_reads_outside(b"fn main() { let _ = \"/*\"; include!(\"f\"); }"));
+        assert!(src_reads_outside(br##"fn main() { let _ = r#" // "#; include_str!("f"); }"##));
+        assert!(src_reads_outside(b"fn main() { let _ = 0..env!(\"N\"); }"));
+        assert!(src_reads_outside(br##"#!/r#"
+fn main() { println!("{}", env!("X")); // "# //
+}
+"##));
+        assert!(!src_reads_outside(b"fn main() { println!(\"hello\"); }"));
+    }
+
+    /// Words that merely contain `env` or `include` are not those macros.
+    /// A raw substring search reports every one of these as a read.
+    #[test]
+    fn outside_input_guard_ignores_non_invocations() {
+        let negatives = [
+            "#!/env!\nfn main() { println!(\"hello\"); }",
+            "fn main() { std::env::args(); }",
+            "fn main() { let environment = 1; }",
+            "fn main() { // include\n println!(\"hi\"); }",
+            "fn main() { /* include! */ println!(\"hi\"); }",
+            "fn main() { /// include_str!(\"x\")\n println!(\"hi\"); }",
+            "fn main() { my_include!(\"x\"); }",
+            "fn main() { let envelope = 1; }",
+            "fn main() { include_dir!(\"x\"); }",
+            "fn main() { println!(\"environment\"); }",
+            "fn main() { let _ = \"env!\"; }",
+            "fn main() { let _ = \"include_str!\"; }",
+            "fn main() { let _ = r#\"env!\"#; }",
+            "fn main() { let _ = b\"include!\"; }",
+            "fn main() { let include = '!'; }",
+            "fn main() { let env = 1; }",
+            "fn main() { let env = true; if env != true {} }",
+            "fn main() { foo.env!(\"X\"); }",
+            "fn main() { r#environment!(\"x\"); }",
+            "fn main() { r#include_dir!(\"x\"); }",
+            "fn main() { std::env::args(); } // include",
+        ];
+        let mut bad = Vec::new();
+        for src in negatives {
+            if src_reads_outside(src.as_bytes()) {
+                bad.push(src);
+            }
+        }
+        assert!(bad.is_empty(), "treated as an external read:\n{}", bad.join("\n"));
+    }
+
     fn req(cmd: Cmd, json: bool, debug: bool) -> Request {
         Request {
             cmd,
@@ -536,7 +917,10 @@ mod tests {
             emit_c: None,
             max_errors: 20,
             run_args: None,
-            harness: false, cc: false, opt_bg: false, overlay: Default::default(),
+            harness: false,
+            cc: false,
+            opt_bg: false,
+            overlay: Default::default(),
             client: Default::default(),
             query: None,
             mark_unread: Vec::new(),
@@ -578,7 +962,13 @@ mod tests {
     #[test]
     fn request_keys_hold_the_lust_settings() {
         let vars = |v: &[(&str, &str)]| v.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect::<Vec<_>>().into_iter();
-        let key = env_key(vars(&[("LUST_RELEASE_C", "1"), ("PATH", "/bin"), ("LUST_NO_DAEMON", "1"), ("LUST_UNWIND_TABLES", "1"), ("LUST_THREADS", "4")]));
+        let key = env_key(vars(&[
+            ("LUST_RELEASE_C", "1"),
+            ("PATH", "/bin"),
+            ("LUST_NO_DAEMON", "1"),
+            ("LUST_UNWIND_TABLES", "1"),
+            ("LUST_THREADS", "4"),
+        ]));
         assert_eq!(key, "LUST_RELEASE_C=1\nLUST_UNWIND_TABLES=1\n");
         assert_eq!(key, env_key(vars(&[("LUST_UNWIND_TABLES", "1"), ("LUST_RELEASE_C", "1")])));
         assert_eq!(env_key(vars(&[("LUST_CACHE_DIR", "/c"), ("HOME", "/h")])), "");

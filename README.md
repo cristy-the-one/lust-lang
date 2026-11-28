@@ -145,6 +145,19 @@ Two safety nets watch the warm answers:
 
 The daemon exits after 30 idle minutes (`LUST_DAEMON_IDLE`, for example `10m`; `0` means never). `LUST_NO_DAEMON=1` turns it off. Its log is `.lust-cache/daemon.log`. Cold runs also use a disk cache in `.lust-cache/`. Do not commit or share it: a cached build can run, so treat it like a ccache directory.
 
+Whole-request caching skips a root source that invokes `env!`, `option_env!`,
+`include!`, `include_str!`, or `include_bytes!`. The name may be path-qualified
+(`std::include_str!`, `core::env!`) or raw (`r#env!` is the identifier `env`,
+which is the macro rustc runs). Whitespace and non-doc comments may sit between
+the name and `!`. A longer identifier, a path segment that is not followed by
+`!` (`std::env::args`), and the same letters inside a comment or a string do
+not count. The scan still skips this cache when it cannot see the rest of the
+file (invalid UTF-8, or an unterminated string, raw string, character literal,
+or block comment) and when any path ends in one of those names followed by `!`,
+even if that path is not the standard macro. Unit object caching still applies.
+`python scripts/cache_outside_inputs.py` checks rebuilds after external-input
+changes against rustc; it is also part of `cache-check.sh`.
+
 ## Build and use
 
 Linux x86_64, Windows x86_64 (MSVC, Windows 10 or 11, PowerShell 7), and macOS arm64 (Apple Silicon, macOS 14 or newer). The daemon listens on a Unix socket on Linux and macOS, and on `127.0.0.1` on Windows (the socket path is a one-line address file). macOS x86_64 uses the native `macos-15-intel` runner and the same required gate as arm64. Releases include `lust-<version>-x86_64-macos.tar.gz` and its `.sha256`, with the same layout as arm64.

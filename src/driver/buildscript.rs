@@ -755,9 +755,17 @@ fn shell_words(s: &str) -> Vec<String> {
 /// except immediately before a quote (the Windows argv quoting rule).
 fn windows_words(text: &str) -> Vec<String> {
     let mut chars = text.chars().peekable();
-    let (mut words, mut word, mut quoted, mut started) = (Vec::new(), String::new(), false, false);
+    let (mut words, mut word, mut quoted, mut started, mut single_style) = (Vec::new(), String::new(), false, false, false);
     while let Some(c) = chars.next() {
         match c {
+            // Cargo under MSYS single-quotes arguments, but leaves the
+            // executable's native backslashes literal.
+            '\'' if !quoted && (!started || single_style) => {
+                started = true;
+                single_style = true;
+                for c in chars.by_ref() { if c == '\'' { break; } word.push(c); }
+            }
+            '\\' if single_style && chars.peek() == Some(&'\'') => { chars.next(); word.push('\''); }
             '\\' => {
                 started = true;
                 let mut n = 1;
@@ -770,7 +778,7 @@ fn windows_words(text: &str) -> Vec<String> {
             }
             '"' => { quoted = !quoted; started = true; }
             c if c.is_whitespace() && !quoted => {
-                if started { words.push(std::mem::take(&mut word)); started = false; }
+                if started { words.push(std::mem::take(&mut word)); started = false; single_style = false; }
             }
             c => { word.push(c); started = true; }
         }
@@ -782,14 +790,22 @@ fn windows_words(text: &str) -> Vec<String> {
 fn windows_printed_command(mut cmd: &str) -> (Vec<(String, String)>, Vec<String>) {
     let mut vars = Vec::new();
     while let Some(assignment) = cmd.strip_prefix("set ") {
-        let mut quoted = false;
+        let (mut quote, mut escaped) = (None, false);
+        let posix = assignment.split_once('=').is_some_and(|(_, v)| v.starts_with('\''));
         let end = assignment.char_indices().find_map(|(i, c)| {
-            if c == '"' { quoted = !quoted; }
-            (!quoted && assignment[i..].starts_with("&&")).then_some(i)
+            if escaped { escaped = false; return None; }
+            if posix && quote != Some('\'') && c == '\\' { escaped = true; return None; }
+            if Some(c) == quote { quote = None; }
+            else if quote.is_none() && matches!(c, '\'' | '"') { quote = Some(c); }
+            (quote.is_none() && assignment[i..].starts_with("&&")).then_some(i)
         });
         let Some(end) = end else { break };
         if let Some((k, v)) = assignment[..end].split_once('=') {
-            vars.push((k.to_string(), v.trim_matches('"').to_string()));
+            // Under MSYS, Cargo combines `set ...&&` with POSIX-quoted
+            // environment values. Native cmd.exe output uses double quotes.
+            let value = if v.starts_with('\'') { shell_words(v).into_iter().next().unwrap_or_default() }
+                        else { v.trim_matches('"').to_string() };
+            vars.push((k.to_string(), value));
         }
         cmd = assignment[end + 2..].trim_start();
     }
@@ -1104,6 +1120,11 @@ mod tests {
         assert_eq!(printed[0].0[0], ("CARGO_MANIFEST_DIR".into(), r"C:\work\pkg".into()));
         assert_eq!(printed[0].0[1], ("EMPTY".into(), "".into()));
         assert_eq!(printed[0].1, [r"C:\Program Files\Rust\rustc.exe", "--crate-name", "build_script_build", "build.rs", "--out-dir", r"C:\work\target dir"]);
+        let msys = r#"Running `set CARGO_MANIFEST_DIR='C:\work pkg'&& set MODE='a&&b'\''s'&& "C:\Program Files\Rust\rustc.exe" build.rs --check-cfg 'cfg(feature, values())' 'O'\''Neil'`"#;
+        let printed = printed_commands(msys);
+        assert_eq!(printed[0].0, [("CARGO_MANIFEST_DIR".into(), r"C:\work pkg".into()), ("MODE".into(), "a&&b's".into())]);
+        assert_eq!(printed[0].1, [r"C:\Program Files\Rust\rustc.exe", "build.rs", "--check-cfg", "cfg(feature, values())", "O'Neil"]);
+
     }
 
     /// Real Cargo runs (a package with no dependencies, offline): the script

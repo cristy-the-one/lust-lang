@@ -355,9 +355,10 @@ fn unesc(s: &str) -> String {
 impl Record {
     /// Serializes the record. Paths are lossy text; a record that
     /// fails to read back is a miss, never a wrong answer.
+    // LBS5 retains source files declared as runtime inputs; older records may omit them.
     fn encode(&self) -> Vec<u8> {
         let p = |p: &Path| esc(&p.to_string_lossy());
-        let mut s = String::from("LBS4\n");
+        let mut s = String::from("LBS5\n");
         s.push_str(&format!("script {}\n", p(&self.script)));
         for (path, h) in &self.sources {
             s.push_str(&format!("src {h} {}\n", p(path)));
@@ -406,7 +407,7 @@ impl Record {
     /// Reads bytes written by `encode`. None on any malformed line.
     fn decode(text: &str) -> Option<Record> {
         let mut lines = text.lines();
-        if lines.next()? != "LBS4" {
+        if lines.next()? != "LBS5" {
             return None;
         }
         let (mut script, mut setup, mut output_hash) = (None, None, None);
@@ -981,18 +982,12 @@ fn run_through_cargo(manifest_dir: &Path, script: &Path, cache_dir: &Path, env: 
         c.bin = replay(&c, rustc.as_deref(), script, cache_dir, env)?.0;
         Some(c)
     });
-    // A rerun-if-changed path that is also a source of the script crate
-    // (scripts list `build.rs` to turn off Cargo's package default) is checked
-    // as a source: by its hash, or with a compile, by the binary a replay
-    // makes. This takes it that a script does not read its own sources when
-    // it runs; Cargo reruns the script when they change because it compiles
-    // it again.
-    let canon_sources: Vec<PathBuf> = if compile.is_some() { sources.iter().map(|p| canon(p)).collect() } else { Vec::new() };
+    // Declared paths are runtime inputs even when they are also Rust sources:
+    // equal replay binaries cannot prove a script's file reads are unchanged.
     let mut inputs: Vec<Input> = parsed
         .rerun_if_changed
         .iter()
         .map(|p| if Path::new(p).is_absolute() { PathBuf::from(p) } else { manifest_dir.join(p) })
-        .filter(|path| !canon_sources.contains(&canon(path)))
         .map(|path| Input { package: false, hash: path_hash(&path), path })
         .collect();
     // Cargo's default for a script with no rerun-if directive.
@@ -1081,7 +1076,9 @@ mod tests {
             output,
             compile: None,
         };
-        let back = Record::decode(&String::from_utf8(rec.encode()).unwrap()).unwrap();
+        let encoded = String::from_utf8(rec.encode()).unwrap();
+        assert!(Record::decode(&encoded.replacen("LBS5\n", "LBS4\n", 1)).is_none(), "legacy records may have omitted source runtime inputs");
+        let back = Record::decode(&encoded).unwrap();
         assert_eq!(
             (back.sources.clone(), back.inputs.clone(), back.setup, back.output_hash),
             (rec.sources.clone(), rec.inputs.clone(), rec.setup, rec.output_hash)
@@ -1127,6 +1124,28 @@ mod tests {
 
     }
 
+    /// A declared runtime read stays an input even when the same file is compiled.
+    #[test]
+    fn declared_source_reads_refresh_even_when_only_comments_change() {
+        let root = std::env::temp_dir().join(format!("lust-buildscript-self-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pkg = root.join("pkg");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::write(pkg.join("Cargo.toml"), "[package]\nname = \"selfread\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n").unwrap();
+        std::fs::write(pkg.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let script = "// first comment\nfn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    let text = std::fs::read_to_string(\"build.rs\").unwrap();\n    println!(\"cargo:rustc-env=SOURCE_LEN={}\", text.len());\n}\n";
+        std::fs::write(pkg.join("build.rs"), script).unwrap();
+        let before = outputs(&pkg, &cache, None).unwrap().unwrap();
+        assert_eq!(before.rustc_env, [("SOURCE_LEN".into(), script.len().to_string())]);
+        let edited = script.replace("first comment", "a longer comment with unchanged compiled behavior");
+        std::fs::write(pkg.join("build.rs"), &edited).unwrap();
+        let after = outputs(&pkg, &cache, None).unwrap().unwrap();
+        assert_eq!(after.rustc_env, [("SOURCE_LEN".into(), edited.len().to_string())], "the declared source read must observe the edited bytes");
+        assert_ne!(before.rustc_env, after.rustc_env);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Real Cargo runs (a package with no dependencies, offline): the script
     /// re-runs exactly when something it read changed, and only then. The
     /// script appends a line to a log at each run.
@@ -1141,7 +1160,9 @@ mod tests {
         std::fs::write(pkg.join("Cargo.toml"), manifest).unwrap();
         std::fs::write(pkg.join("src/main.rs"), "fn main() {}\n").unwrap();
         // `helper.rs` is a module of the script (its compile's dep-info names it), not a rerun-if-changed path.
-        let script = "// v1: a plain comment.\nmod helper;\n/// Prints the directives.\nfn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:rerun-if-changed=data.txt\");\n    \
+        // data/assets already disable package-wide tracking. The source edits below
+        // are compile inputs only, not declared runtime reads of build.rs.
+        let script = "// v1: a plain comment.\nmod helper;\n/// Prints the directives.\nfn main() {\n    println!(\"cargo:rerun-if-changed=data.txt\");\n    \
              println!(\"cargo:rerun-if-changed=assets\");\n    println!(\"cargo:rustc-cfg=bs_{}\", helper::tag());\n    \
              let data = std::fs::read_to_string(\"data.txt\").unwrap_or_default();\n    println!(\"cargo:rustc-env=BS_DATA={}\", data.trim());\n    \
              std::fs::write(std::path::Path::new(&std::env::var(\"OUT_DIR\").unwrap()).join(\"gen.txt\"), &data).unwrap();\n    \

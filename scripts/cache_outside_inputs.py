@@ -31,6 +31,7 @@ def main():
         # A shebang is discarded by Rust's lexer. Quotes there must not hide
         # a real macro in the body by looking like a multi-line raw string.
         forms.append(('shebang', '', '#!/r#"\n', ' // "# //\n'))
+        forms.append(('bom-shebang', '', '\ufeff#!/r#"\n', ' // "# //\n'))
         for name in names:
             for label, gap, prefix, suffix_text in forms:
                 case = base / f'{name}-{label}'
@@ -52,7 +53,7 @@ def main():
                     run([str(lust), 'build', str(source), '-o', str(cached)], env)
                     run(['rustc', '--edition=2024', str(source), '-o', str(oracle)], env)
                     actual, expected = run([str(cached)], env), run([str(oracle)], env)
-                    assert actual == expected, (name, gap, value, actual, expected)
+                    assert actual == expected, (name, label, gap, value, actual, expected)
     print(f'ok: {len(names) * len(forms) * 2} cached builds match rustc after external-input changes')
 
 

@@ -461,6 +461,8 @@ fn skip_number(src: &str, i: usize) -> usize {
 /// `None` when a literal or comment does not end and the rest of the file
 /// cannot be classified. The caller treats that as a read.
 fn outside_macro(src: &str) -> Option<bool> {
+    // Cache input is raw; source loading strips one leading BOM before lexing.
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let b = src.as_bytes();
     let mut i = crate::lexer::shebang_end(b);
     // `.name` is a field, not a macro path. `..name!` is a range end and is a use.
@@ -866,6 +868,10 @@ mod tests {
 fn main() { println!("{}", env!("X")); // "# //
 }
 "##));
+        assert!(src_reads_outside(concat!("\u{feff}", r##"#!/r#"
+fn main() { println!("{}", env!("X")); // "# //
+}
+"##).as_bytes()));
         assert!(!src_reads_outside(b"fn main() { println!(\"hello\"); }"));
     }
 
@@ -875,6 +881,7 @@ fn main() { println!("{}", env!("X")); // "# //
     fn outside_input_guard_ignores_non_invocations() {
         let negatives = [
             "#!/env!\nfn main() { println!(\"hello\"); }",
+            "\u{feff}#!/env!\nfn main() { println!(\"hello\"); }",
             "fn main() { std::env::args(); }",
             "fn main() { let environment = 1; }",
             "fn main() { // include\n println!(\"hi\"); }",

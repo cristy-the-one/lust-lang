@@ -563,7 +563,7 @@ fn preprocessed_kept_in(work: &Path, name: &str, c_text: &str, words: &[String],
     for h in rule.split_once(": ").map_or("", |(_, r)| r).replace("\\\n", " ").split_whitespace().filter(|h| !h.contains("stdin")) {
         match header(h) {
             Some(d) => rec.push_str(&format!("{d}\t{h}\n")),
-            None => return Some(bytes),
+            None => { #[cfg(test)] eprintln!("unreadable preprocessor dependency: {h:?}; rule={rule:?}"); return Some(bytes); },
         }
     }
     let tmp = |p: &Path| PathBuf::from(format!("{}.tmp{}", p.display(), std::process::id()));

@@ -576,6 +576,7 @@ fn fresh_record(manifest_dir: &Path, cache_dir: &Path, script: &Path, env: Clien
             let c = rec.compile.as_ref()?;
             let (bin, sources, vars) = replay(c, rec.rustc.as_deref(), script, cache_dir, env)?;
             if bin != c.bin {
+                #[cfg(test)] eprintln!("buildscript replay hash changed: {} -> {}", c.bin, bin);
                 return None;
             }
             rec.sources = source_hashes(sources, script);
@@ -650,8 +651,17 @@ fn replay(c: &Compile, rustc: Option<&Path>, script: &Path, cache_dir: &Path, en
         cmd.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
     }
     cmd.envs(c.vars.iter().map(|(k, v)| (k, v)));
+    #[cfg(test)] cmd.stderr(std::process::Stdio::inherit());
     let made = cmd.status().is_ok_and(|s| s.success()).then(|| {
         let bin = std::fs::read(scratch.join(format!("build_script_build{}{}", extra_filename(&argv), std::env::consts::EXE_SUFFIX))).ok()?;
+        #[cfg(test)] {
+            let old = cache_dir.join("last-replay.exe");
+            if let Ok(before) = std::fs::read(&old) {
+                let diff: Vec<_> = before.iter().zip(&bin).enumerate().filter(|(_, (a,b))| a != b).take(48).map(|(i,(a,b))| (i,*a,*b)).collect();
+                eprintln!("replay binary lengths {} -> {}, first differences {:?}", before.len(), bin.len(), diff);
+            }
+            let _ = std::fs::write(old, &bin);
+        }
         let (_, sources, vars) = compile_dep_info(&argv, script)?;
         Some((hash_parts(&[&bin]), sources, vars))
     });
@@ -958,6 +968,7 @@ fn run_through_cargo(manifest_dir: &Path, script: &Path, cache_dir: &Path, env: 
     });
     let rustc = run.and_then(|(vars, _)| vars.iter().find(|(k, _)| k == "RUSTC")).map(|(_, v)| PathBuf::from(v));
     let dep = compile.and_then(|(_, argv)| compile_dep_info(argv, script));
+    #[cfg(test)] eprintln!("buildscript capture: compile={}, run={}, dep={}", compile.is_some(), run.is_some(), dep.is_some());
     let (sources, compile_vars) = dep.clone().map(|(_, f, v)| (f, v)).unwrap_or_default();
     // The compile, replayed once now: its binary's hash, for the next check.
     let compile = compile.zip(dep).and_then(|((vars, argv), (cwd, _, _))| {

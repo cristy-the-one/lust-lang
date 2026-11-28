@@ -2086,6 +2086,7 @@ mod tests {
         let req = GraphRequest {
             manifest_path: dir.join("b/Cargo.toml"),
             features: vec!["x".into()],
+            env: Some(std::env::vars().filter(|(k, _)| k != "CARGO_TERM_COLOR").chain([("CARGO_TERM_COLOR".into(), "always".into())]).collect()),
             default_features: true,
             cargo_net: crate::protocol::CargoNet { offline: true, locked: false },
             ..Default::default()

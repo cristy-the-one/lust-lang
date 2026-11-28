@@ -796,7 +796,7 @@ fn windows_printed_command(mut cmd: &str) -> (Vec<(String, String)>, Vec<String>
             if escaped { escaped = false; return None; }
             if posix && quote != Some('\'') && c == '\\' { escaped = true; return None; }
             if Some(c) == quote { quote = None; }
-            else if quote.is_none() && matches!(c, '\'' | '"') { quote = Some(c); }
+            else if quote.is_none() && (c == '"' || (posix && c == '\'')) { quote = Some(c); }
             (quote.is_none() && assignment[i..].starts_with("&&")).then_some(i)
         });
         let Some(end) = end else { break };
@@ -1114,10 +1114,10 @@ mod tests {
 
     #[test]
     fn windows_cargo_commands_preserve_paths_and_environment() {
-        let line = r#"Running `set CARGO_MANIFEST_DIR=C:\work\pkg&& set EMPTY=""&& set PATH="C:\Program Files\tools;C:\bin"&& "C:\Program Files\Rust\rustc.exe" --crate-name build_script_build build.rs --out-dir "C:\work\target dir"`"#;
+        let line = r#"Running `set CARGO_MANIFEST_DIR=C:\O'Neil\pkg&& set EMPTY=""&& set PATH="C:\Program Files\tools;C:\bin"&& "C:\Program Files\Rust\rustc.exe" --crate-name build_script_build build.rs --out-dir "C:\work\target dir"`"#;
         let printed = printed_commands(line);
         assert_eq!(printed.len(), 1);
-        assert_eq!(printed[0].0[0], ("CARGO_MANIFEST_DIR".into(), r"C:\work\pkg".into()));
+        assert_eq!(printed[0].0[0], ("CARGO_MANIFEST_DIR".into(), r"C:\O'Neil\pkg".into()));
         assert_eq!(printed[0].0[1], ("EMPTY".into(), "".into()));
         assert_eq!(printed[0].1, [r"C:\Program Files\Rust\rustc.exe", "--crate-name", "build_script_build", "build.rs", "--out-dir", r"C:\work\target dir"]);
         let msys = r#"Running `set CARGO_MANIFEST_DIR='C:\work pkg'&& set MODE='a&&b'\''s'&& "C:\Program Files\Rust\rustc.exe" build.rs --check-cfg 'cfg(feature, values())' 'O'\''Neil'`"#;

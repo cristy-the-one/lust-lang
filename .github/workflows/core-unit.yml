@@ -1,0 +1,89 @@
+name: Core unit baseline
+
+on:
+  push:
+    branches: [next]
+  pull_request:
+    branches: [next]
+  workflow_dispatch:
+
+concurrency:
+  group: core-units-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  core-unit:
+    name: core-unit (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+          - platform: windows-x86_64
+            os: windows-latest
+          - platform: macos-arm64
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - name: Install macOS GNU tools
+        if: runner.os == 'macOS'
+        run: brew install bash coreutils findutils gnu-sed
+      - name: Install Windows GNU-style C compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "zig-x86_64-windows-0.14.1"
+          Invoke-WebRequest "https://ziglang.org/download/0.14.1/$name.zip" -OutFile "$env:TEMP/zig.zip"
+          Expand-Archive "$env:TEMP/zig.zip" -DestinationPath "$env:TEMP/zig-root"
+          echo "$env:TEMP/zig-root/$name" >> $env:GITHUB_PATH
+      - name: Build pinned tcc (Unix)
+        if: runner.os != 'Windows'
+        run: bash scripts/build-tcc.sh
+      - name: Build pinned tcc (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath
+          Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          ./scripts/build-tcc.ps1
+      - name: Run all core units
+        shell: bash
+        env:
+          LUST_TCC_HOME: ${{ github.workspace }}/third_party/tcc
+        run: |
+          set -o pipefail
+          if [ "${RUNNER_OS:-}" = Windows ]; then
+            vswhere='/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe'
+            vs=$("$vswhere" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')
+            link=$(find "$(cygpath -u "$vs")/VC/Tools/MSVC" -path '*/bin/Hostx64/x64/link.exe' -type f | head -1)
+            test -n "$link"
+            export PATH="$(dirname "$link"):$PATH"
+          fi
+          if ! command -v cc && ! command -v clang && ! command -v gcc && ! command -v zig; then
+            echo "Core units require a C compiler in CI" >&2
+            exit 1
+          fi
+          cargo test --locked --bin lust-core -- --nocapture 2>&1 | tee core-units.log
+          grep 'test result:' core-units.log >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: core-units-${{ matrix.platform }}
+          path: core-units.log
+  core-units:
+    name: core-units
+    if: always()
+    needs: [core-unit]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all three platforms
+        env:
+          RESULT: ${{ needs.core-unit.result }}
+        run: test "$RESULT" = success

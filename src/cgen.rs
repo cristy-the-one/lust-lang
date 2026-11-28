@@ -15041,8 +15041,9 @@ mod tests {
             std::fs::write(&f, u).unwrap();
             files.push(f);
         }
-        let exe = dir.join("prog");
-        let cc = std::process::Command::new("cc").arg("-O0").arg("-w").arg("-o").arg(&exe).args(&files).output().unwrap();
+        let exe = dir.join(format!("prog{}", std::env::consts::EXE_SUFFIX));
+        let Some(mut compiler) = crate::test_support::cc("float_and_fnptr_ir_runs") else { return };
+        let cc = compiler.arg("-O0").arg("-w").arg("-o").arg(&exe).args(&files).args(if cfg!(windows) { &["-lws2_32"][..] } else { &[][..] }).output().unwrap();
         assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
         let run = std::process::Command::new(&exe).output().unwrap();
         assert!(run.status.success(), "run failed: {}", String::from_utf8_lossy(&run.stderr));
@@ -15628,7 +15629,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("h.c");
         std::fs::write(&f, unit_header()).unwrap();
-        let cc = std::process::Command::new("cc").args(["-fsyntax-only", "-std=gnu11"]).arg(&f).output().unwrap();
+        let Some(mut compiler) = crate::test_support::cc("unit_header_defines_each_macro_once") else { return };
+        let cc = compiler.args(["-fsyntax-only", "-std=gnu11"]).arg(&f).output().unwrap();
         let err = String::from_utf8_lossy(&cc.stderr);
         assert!(cc.status.success() && !err.contains("redefined"), "{err}");
     }
@@ -15701,7 +15703,8 @@ mod tests {
         for (k, t) in parts.iter().chain([&index]).enumerate() {
             let f = dir.join(format!("p{k}.c"));
             std::fs::write(&f, t).unwrap();
-            let cc = std::process::Command::new("cc").args(["-fsyntax-only", "-w", "-std=gnu11"]).arg(&f).output().unwrap();
+            let Some(mut compiler) = crate::test_support::cc("statics_parts_change_only_where_the_static_is") else { return };
+            let cc = compiler.args(["-fsyntax-only", "-w", "-std=gnu11"]).arg(&f).output().unwrap();
             assert!(cc.status.success(), "part {k} compiles:\n{}\n{t}", String::from_utf8_lossy(&cc.stderr));
         }
     }

@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod test_support;
 // lust-core: the lust compiler (see DESIGN.md). Usually started by the `lust` client.
 //
 //   lust-core check|build|run <file.rs> ...   compile cold, in this process

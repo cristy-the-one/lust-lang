@@ -1409,6 +1409,8 @@ fn simple_targets(pkg: &SimpleManifest, dir: &Path) -> Option<Vec<TargetInfo>> {
             });
         }
     }
+    // Discovery order is not semantic, but target enumeration must be stable across filesystems.
+    targets.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.kind.cmp(&b.kind)));
     (!targets.is_empty()).then_some(targets)
 }
 
@@ -2084,6 +2086,7 @@ mod tests {
         let req = GraphRequest {
             manifest_path: dir.join("b/Cargo.toml"),
             features: vec!["x".into()],
+            env: Some(std::env::vars().filter(|(k, _)| k != "CARGO_TERM_COLOR").chain([("CARGO_TERM_COLOR".into(), "always".into())]).collect()),
             default_features: true,
             cargo_net: crate::protocol::CargoNet { offline: true, locked: false },
             ..Default::default()

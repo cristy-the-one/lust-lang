@@ -208,6 +208,8 @@ adapter_oracles() {
   done
   return "$st"
 }
+run_step "case pool scheduling" bash scripts/test-case-pool.sh
+run_step "core unit tests" cargo test --locked --bin lust-core -- --nocapture
 run_step "base64, sha2, libm, flate2, quick-xml, and zip adapters" adapter_oracles
 # The OCCT oracle skips when the shim cache is absent. CI does not install OCCT.
 run_step "occt shim oracle (skip without the cache)" scripts/occt-oracle.sh

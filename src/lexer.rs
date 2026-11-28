@@ -585,7 +585,7 @@ fn is_xid_continue(c: char) -> bool {
 /// answer from the byte alone; only a byte at or above 0x80 decodes
 /// a char and looks in the XID table.
 #[inline]
-fn is_ident_start_at(src: &str, b: &[u8], at: usize) -> bool {
+pub(crate) fn is_ident_start_at(src: &str, b: &[u8], at: usize) -> bool {
     match b.get(at) {
         Some(&c) if c.is_ascii_alphabetic() || c == b'_' => true,
         Some(&c) if c >= 0x80 => src[at..].chars().next().is_some_and(is_xid_start),
@@ -600,7 +600,7 @@ fn is_ident_start_at(src: &str, b: &[u8], at: usize) -> bool {
 /// 0x80 goes to the char loop. Returns true when the scanned text
 /// holds a non-ASCII char.
 #[inline]
-fn scan_ident_tail(src: &str, b: &[u8], i: &mut usize) -> bool {
+pub(crate) fn scan_ident_tail(src: &str, b: &[u8], i: &mut usize) -> bool {
     let mut j = *i;
     while j < b.len() {
         let c = b[j];
@@ -845,8 +845,22 @@ fn bidi_in(src: &str, start: usize, end: usize, what: &str, file: FileId, base: 
         "L0545",
         Span::new(file, base + at, base + at + c.len_utf8() as u32),
         format!("unicode codepoint changing visible direction of text present in {what}"),
-        format!("Remove the codepoint, or write it as the escape `\\u{{{:X}}}` in a literal (rustc `text_direction_codepoint_in_{}`).", c as u32, if what == "comment" { "comment" } else { "literal" }),
+        format!(
+            "Remove the codepoint, or write it as the escape `\\u{{{:X}}}` in a literal (rustc `text_direction_codepoint_in_{}`).",
+            c as u32,
+            if what == "comment" { "comment" } else { "literal" }
+        ),
     ))
+}
+
+/// End of a byte-zero shebang, or zero for ordinary source / an inner attribute.
+/// Shared with source scans so discarded header text cannot hide real tokens.
+pub(crate) fn shebang_end(b: &[u8]) -> usize {
+    if b.get(..2) != Some(b"#!") { return 0; }
+    let mut j = 2;
+    while matches!(b.get(j), Some(b' ' | b'\t')) { j += 1; }
+    if b.get(j) == Some(&b'[') { return 0; }
+    b.iter().position(|&c| c == b'\n').unwrap_or(b.len())
 }
 
 pub fn lex(src: &str, file: FileId, base: u32, interner: &Interner) -> Result<Lexed, Diag> {
@@ -870,21 +884,8 @@ pub fn lex(src: &str, file: FileId, base: u32, interner: &Interner) -> Result<Le
             "Rewrite the name in NFC form (use precomposed characters), or use an ASCII name.",
         )
     };
-    // A shebang line (`#!/usr/bin/env ...`) at the very start of a file is
-    // skipped, as in rustc. `#!` followed (after spaces) by `[` is an inner
-    // attribute, not a shebang. Only a file's first bytes qualify: `base`
-    // is zero exactly for a whole file, not for a chunk of one.
-    if base == 0 && b.get(..2) == Some(b"#!") {
-        let mut j = 2;
-        while matches!(b.get(j), Some(b' ' | b'\t')) {
-            j += 1;
-        }
-        if b.get(j) != Some(&b'[') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-        }
-    }
+    // Chunks do not start a new file: only byte zero can carry a shebang.
+    if base == 0 { i = shebang_end(b); }
     while i < b.len() {
         let c = b[i];
         let start = i;

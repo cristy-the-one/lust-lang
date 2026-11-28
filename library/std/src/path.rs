@@ -884,7 +884,7 @@ impl PathBuf {
     pub fn push<P: AsRef<Path>>(&mut self, path: P) {
         let path = path.as_ref();
         let bytes = self.inner.as_encoded_bytes();
-        let mut need_sep = !bytes.is_empty() && !is_sep_byte(*bytes.last().unwrap());
+        let mut need_sep = !bytes.is_empty() && !is_sep_byte(*bytes.last().unwrap()); //@ never
         // `C:` plus a relative path stays `C:foo`, with no separator.
         if disk_prefix_len(bytes) == bytes.len() {
             need_sep = false;

@@ -150,7 +150,7 @@ pub fn site(p: &Program, map: &SourceMap, span: Span) -> Option<(u32, u32, u32)>
             return None;
         }
         let path = std::path::Path::new(map.path(span.file));
-        let rel = path.strip_prefix(crate::resolve::adapters::library_root()).ok()?.to_str()?.to_string();
+        let rel = path.strip_prefix(crate::resolve::adapters::library_root()).ok()?.to_str()?.replace('\\', "/");
         // Keyed by the text's address and length: a reloaded file is a new text.
         let text = map.text(span.file)?;
         (map.line_display_col(span).0, markers((rel, text.as_ptr() as usize, text.len()), || Some(text.to_string()))?)
@@ -191,7 +191,7 @@ mod tests {
             files.sort();
             for path in files.into_iter().filter(|p| p.extension().is_some_and(|e| e == "rs")) {
                 let text = std::fs::read_to_string(&path).unwrap();
-                let rel = path.strip_prefix(&root).unwrap().display().to_string();
+                let rel = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
                 // The lang enum methods splice as one block, not a hidden
                 // module, so `site` reads no marker there: every panic in
                 // them is in a `#[track_caller]` fn or unreachable.

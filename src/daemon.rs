@@ -155,9 +155,21 @@ fn hang_limit() -> Option<std::time::Duration> {
 /// answer has sent its whole request and reads, so no event is pending.
 #[cfg(unix)]
 fn client_gone(fd: ConnToken) -> bool {
-    let mut pfd = PollFd { fd, events: POLLRDHUP, revents: 0 };
+    let mut pfd = PollFd { fd, events: POLLIN | POLLRDHUP, revents: 0 };
     // SAFETY: one valid pollfd for the duration of the call; timeout 0.
-    unsafe { poll(&mut pfd, 1, 0) > 0 && pfd.revents & (POLLRDHUP | POLLHUP | POLLERR) != 0 }
+    if unsafe { poll(&mut pfd, 1, 0) } <= 0 { return false; }
+    if pfd.revents & (POLLRDHUP | POLLHUP | POLLERR) != 0 { return true; }
+    if pfd.revents & POLLIN == 0 { return false; }
+    // Darwin has no POLLRDHUP: EOF is readable. Peek without consuming
+    // request bytes, and never block if another reader drained the socket.
+    unsafe extern "C" { fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize; }
+    #[cfg(target_os = "macos")]
+    const DONTWAIT: i32 = 0x80;
+    #[cfg(not(target_os = "macos"))]
+    const DONTWAIT: i32 = 0x40;
+    let mut byte = 0u8;
+    // SAFETY: fd is live and byte is writable for the one-byte nonblocking peek.
+    unsafe { recv(fd, &mut byte, 1, 0x2 | DONTWAIT) == 0 }
 }
 
 #[cfg(windows)]
@@ -1965,8 +1977,13 @@ mod tests {
     fn client_gone_sees_a_closed_peer_only() {
         #[cfg(unix)]
         {
-            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (mut ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
             assert!(!client_gone(ours.as_raw_fd()));
+            std::io::Write::write_all(&mut theirs, b"x").unwrap();
+            assert!(!client_gone(ours.as_raw_fd()), "pending request data is not EOF");
+            let mut byte = [0u8];
+            std::io::Read::read_exact(&mut ours, &mut byte).unwrap();
+            assert_eq!(byte, *b"x", "the watchdog must not consume request data");
             drop(theirs);
             assert!(client_gone(ours.as_raw_fd()));
         }

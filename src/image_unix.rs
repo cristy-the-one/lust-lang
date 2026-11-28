@@ -2145,13 +2145,20 @@ fn write_sparse_at(file: &std::fs::File, out: u64, a: usize, len: usize) -> bool
     true
 }
 
+#[cfg(target_os = "macos")]
+const SEEK_DATA: c_int = 4;
+#[cfg(target_os = "macos")]
+const SEEK_HOLE: c_int = 3;
+#[cfg(not(target_os = "macos"))]
+const SEEK_DATA: c_int = 3;
+#[cfg(not(target_os = "macos"))]
+const SEEK_HOLE: c_int = 4;
+
 /// Copies `len` bytes of file `src` at `off` to file `dst` at `out`, data
 /// extents only (`SEEK_DATA`, `SEEK_HOLE`): a hole stays a hole. In the
 /// kernel (`copy_file_range`), or through a stack buffer where that
 /// fails. Allocates nothing.
 fn copy_extents(src: c_int, mut off: u64, dst: c_int, mut out: u64, len: u64) -> bool {
-    const SEEK_DATA: c_int = 3;
-    const SEEK_HOLE: c_int = 4;
     let end = off + len;
     while off < end {
         // SAFETY: lseek on an open fd; copies use explicit offsets.
@@ -2938,7 +2945,7 @@ mod tests {
         // The gap is a hole on file systems that keep them (data starts
         // again only at the second page's copy).
         // SAFETY: lseek on an open fd.
-        let next = unsafe { lseek(dst.as_raw_fd(), 2 * PAGE as i64, 3) };
+        let next = unsafe { lseek(dst.as_raw_fd(), 2 * PAGE as i64, SEEK_DATA) };
         assert!(next < 0 || next as usize >= 2 * PAGE, "data at {next}");
         let _ = std::fs::remove_dir_all(&dir);
     }

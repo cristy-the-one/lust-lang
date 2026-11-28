@@ -41,6 +41,8 @@ pub fn check_command(manifest: &Path, triple: &str, env: Option<&[(String, Strin
     if let Some(dir) = manifest.parent() {
         cmd.current_dir(dir);
     }
+    // This probe parses Cargo diagnostics; terminal color must not hide `error:`.
+    cmd.env("CARGO_TERM_COLOR", "never");
     cmd.args(["check", "--message-format=json", "--manifest-path"]).arg(manifest);
     if !triple.is_empty() {
         cmd.args(["--target", triple]);

@@ -54,7 +54,9 @@
 #              tcc accepts silently) fails loudly here. A unit whose sanitized
 #              build passes SAN_CC_LIMIT seconds (default 20) is built at -O0.
 #   CASE_TIMEOUT seconds per compile (default 30), RUN_TIMEOUT per run
-#   (default 10). A case whose lust compile times out reruns once, alone, at
+#   (default 10). A first-line `// run-serial` isolates an exhaustive runtime
+#   case from parallel compiler work without changing either limit.
+#   A case whose lust compile times out reruns once, alone, at
 #   RETRY_CASE_TIMEOUT (default 6x); only a second timeout is a HANG failure
 #   (scripts/case-pool.sh). A missing or empty fixture dir fails the run, as does
 #   a filter that matches no case (ARCH 9.3: no silent skips).

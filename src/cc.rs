@@ -1518,7 +1518,7 @@ mod tests {
     fn cxx_driver_matches_the_c_driver() {
         let words = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<String>>();
         assert_eq!(super::cxx_for(&words("zig cc -target x86_64-linux-musl")), words("zig c++ -target x86_64-linux-musl"));
-        assert_eq!(super::cxx_for(&words("/usr/bin/clang-18")), words("/usr/bin/clang++-18"));
+        assert_eq!(super::cxx_for(&words("/usr/bin/clang-18")), vec![std::path::Path::new("/usr/bin").join("clang++-18").to_string_lossy().into_owned()]);
         assert_eq!(super::cxx_for(&words("x86_64-linux-musl-gcc")), words("x86_64-linux-musl-g++"));
         assert_eq!(super::cxx_for(&words("cc")), words("c++"));
         assert_eq!(super::cxx_for(&words("clang++")), words("clang++"));

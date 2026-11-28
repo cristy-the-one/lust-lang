@@ -6228,7 +6228,7 @@ mod tests {
             assert_eq!(at(lust, "/library/deps/bumpalo/src/lib.rs"), "library/deps/bumpalo/src/lib.rs");
             assert_eq!(at(lust, "/library/std/src/platform.rs"), "library/std/src/platform.rs");
         }
-        assert_eq!(location_path("/ws/crates/a/src/lib.rs", Path::new("/opt/lust/library"), Some(Path::new("/ws")), &client), "crates/a/src/lib.rs");
+        assert_eq!(location_path("/ws/crates/a/src/lib.rs", Path::new("/opt/lust/library"), Some(Path::new("/ws")), &client), if cfg!(windows) { "crates\\a\\src\\lib.rs" } else { "crates/a/src/lib.rs" });
         assert_eq!(location_path("/elsewhere/x.rs", Path::new("/opt/lust/library"), Some(Path::new("/ws")), &client), "/elsewhere/x.rs");
     }
 

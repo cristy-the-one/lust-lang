@@ -1409,6 +1409,8 @@ fn simple_targets(pkg: &SimpleManifest, dir: &Path) -> Option<Vec<TargetInfo>> {
             });
         }
     }
+    // Discovery order is not semantic, but target enumeration must be stable across filesystems.
+    targets.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.kind.cmp(&b.kind)));
     (!targets.is_empty()).then_some(targets)
 }
 

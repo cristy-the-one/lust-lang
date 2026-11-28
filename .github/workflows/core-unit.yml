@@ -55,6 +55,13 @@ jobs:
           LUST_TCC_HOME: ${{ github.workspace }}/third_party/tcc
         run: |
           set -o pipefail
+          if [ "${RUNNER_OS:-}" = Windows ]; then
+            vswhere='/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe'
+            vs=$("$vswhere" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')
+            link=$(find "$(cygpath -u "$vs")/VC/Tools/MSVC" -path '*/bin/Hostx64/x64/link.exe' -type f | head -1)
+            test -n "$link"
+            export PATH="$(dirname "$link"):$PATH"
+          fi
           if ! command -v cc && ! command -v clang && ! command -v gcc && ! command -v zig; then
             echo "Core units require a C compiler in CI" >&2
             exit 1

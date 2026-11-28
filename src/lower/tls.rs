@@ -557,18 +557,28 @@ int main(void) {
     return 0;
 }
 "#;
+        // Exercise native Windows TLS/thread teardown rather than requiring pthreads.
+        #[cfg(windows)]
+        let harness = harness.replace("#include <pthread.h>", "#include <windows.h>")
+            .replace("static void *worker(void *arg)", "static DWORD WINAPI worker(void *arg)")
+            .replace("pthread_t t;", "HANDLE t;")
+            .replace("pthread_create(&t, 0, worker, (void *)i);", "t = CreateThread(NULL, 0, worker, (void *)(intptr_t)i, 0, NULL); if (!t) return 1;")
+            .replace("pthread_join(t, 0);", "WaitForSingleObject(t, INFINITE); CloseHandle(t);");
         let dir = std::env::temp_dir().join(format!("lust-tls-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (rt, h) = (dir.join("rt.c"), dir.join("harness.c"));
         std::fs::write(&rt, crate::cgen::runtime_unit()).unwrap();
-        std::fs::write(&h, harness).unwrap();
-        let exe = dir.join("prog");
-        let cc = std::process::Command::new("cc").args(["-O0", "-w", "-pthread", "-o"]).arg(&exe).arg(&h).arg(&rt).arg("-lm").output().unwrap();
+        std::fs::write(&h, &harness).unwrap();
+        let exe = dir.join(format!("prog{}", std::env::consts::EXE_SUFFIX));
+        let Some(mut compiler) = crate::test_support::cc("thread_exit_runs_destructors_newest_first") else { return };
+        if cfg!(unix) { compiler.arg("-pthread"); }
+        let cc = compiler.args(["-O0", "-w", "-o"]).arg(&exe).arg(&h).arg(&rt).arg("-lm").args(if cfg!(windows) { &["-lws2_32"][..] } else { &[][..] }).output().unwrap();
         assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
         let run = std::process::Command::new(&exe).output().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(run.status.success(), "run failed: {}", String::from_utf8_lossy(&run.stderr));
         let want = "drop 12 b=2\ndrop 11 b=2\ndrop 22 b=2\ndrop 21 b=2\nmain exit\ndrop 1 b=0\n";
-        assert_eq!(String::from_utf8(run.stdout).unwrap(), want);
+        // This harness uses C text-mode stdout on Windows; assert destructor order independent of CRLF.
+        assert_eq!(String::from_utf8(run.stdout).unwrap().replace("\r\n", "\n"), want);
     }
 }

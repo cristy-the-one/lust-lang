@@ -3613,7 +3613,7 @@ mod tests {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(any())]
 pub fn os_name() -> &'static str {
     \"other\"
 }

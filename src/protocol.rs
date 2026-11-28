@@ -2196,7 +2196,7 @@ mod tests {
         assert_eq!(a.session.features, ["alpha"]);
         assert_eq!(both.session.features, ["alpha", "beta"]);
         let plain = compile_req(&["check", "/tmp/x/main.rs"]);
-        assert_eq!(plain.session, SessionKey::synthetic(Path::new("/tmp/x/main.rs"), false), "no flags stays synthetic");
+        assert_eq!(plain.session, SessionKey::synthetic(&plain.file, false), "no flags stays synthetic");
         // Every resolver input separates keys on its own.
         let t = compile_req(&["check", "/tmp/x/main.rs", "--target", "x86_64-unknown-linux-gnu"]);
         assert_ne!(plain.session, t.session, "target triple");
@@ -2336,7 +2336,7 @@ mod tests {
                 assert!(reqs.iter().all(|r| r.cc && matches!(r.cmd, Cmd::Build)));
                 assert_eq!(reqs[0].session.target_triple, "x86_64-unknown-linux-musl");
                 assert_eq!(reqs[0].session.features, ["noembed"]);
-                assert_eq!(reqs[1].out, PathBuf::from("/tmp/x/dist/aarch64-unknown-linux-musl/main"));
+                assert_eq!(reqs[1].out, std::env::current_dir().unwrap().join("/tmp/x/dist/aarch64-unknown-linux-musl/main"));
                 assert!(!reqs[0].session.profile.overflow_checks, "the release base turns overflow checks off");
                 assert!(!reqs[0].session.profile.debug_assertions, "release profile");
             }

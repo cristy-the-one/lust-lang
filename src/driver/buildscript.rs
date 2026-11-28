@@ -631,6 +631,11 @@ fn replay(c: &Compile, rustc: Option<&Path>, script: &Path, cache_dir: &Path, en
             _ => argv.push(a.clone()),
         }
     }
+    // Debug information describes source text and scratch output paths, not script behavior.
+    argv.extend(["-C".into(), "debuginfo=0".into(), "-C".into(), "strip=debuginfo".into()]);
+    // link.exe otherwise stamps each replay and allocates a fresh PDB GUID.
+    #[cfg(windows)]
+    argv.extend(["-C".into(), "link-arg=/Brepro".into()]);
     let program = match (argv.first(), rustc) {
         (Some(p), Some(r)) if !p.contains('/') => r.to_path_buf(),
         (p, _) => PathBuf::from(p?),
@@ -646,7 +651,7 @@ fn replay(c: &Compile, rustc: Option<&Path>, script: &Path, cache_dir: &Path, en
     }
     cmd.envs(c.vars.iter().map(|(k, v)| (k, v)));
     let made = cmd.status().is_ok_and(|s| s.success()).then(|| {
-        let bin = std::fs::read(scratch.join(format!("build_script_build{}", extra_filename(&argv)))).ok()?;
+        let bin = std::fs::read(scratch.join(format!("build_script_build{}{}", extra_filename(&argv), std::env::consts::EXE_SUFFIX))).ok()?;
         let (_, sources, vars) = compile_dep_info(&argv, script)?;
         Some((hash_parts(&[&bin]), sources, vars))
     });
@@ -746,6 +751,51 @@ fn shell_words(s: &str) -> Vec<String> {
     words
 }
 
+/// Cargo prints cmd.exe syntax on Windows. Backslashes in paths are literal
+/// except immediately before a quote (the Windows argv quoting rule).
+fn windows_words(text: &str) -> Vec<String> {
+    let mut chars = text.chars().peekable();
+    let (mut words, mut word, mut quoted, mut started) = (Vec::new(), String::new(), false, false);
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                started = true;
+                let mut n = 1;
+                while chars.peek() == Some(&'\\') { chars.next(); n += 1; }
+                if chars.peek() == Some(&'"') {
+                    word.extend(std::iter::repeat_n('\\', n / 2));
+                    chars.next();
+                    if n % 2 == 1 { word.push('"'); } else { quoted = !quoted; }
+                } else { word.extend(std::iter::repeat_n('\\', n)); }
+            }
+            '"' => { quoted = !quoted; started = true; }
+            c if c.is_whitespace() && !quoted => {
+                if started { words.push(std::mem::take(&mut word)); started = false; }
+            }
+            c => { word.push(c); started = true; }
+        }
+    }
+    if started { words.push(word); }
+    words
+}
+
+fn windows_printed_command(mut cmd: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let mut vars = Vec::new();
+    while let Some(assignment) = cmd.strip_prefix("set ") {
+        let mut quoted = false;
+        let end = assignment.char_indices().find_map(|(i, c)| {
+            if c == '"' { quoted = !quoted; }
+            (!quoted && assignment[i..].starts_with("&&")).then_some(i)
+        });
+        let Some(end) = end else { break };
+        if let Some((k, v)) = assignment[..end].split_once('=') {
+            vars.push((k.to_string(), v.trim_matches('"').to_string()));
+        }
+        cmd = assignment[end + 2..].trim_start();
+    }
+    (vars, windows_words(cmd))
+}
+
 /// The commands `cargo -vv` printed as it ran them (``Running `...` ``):
 /// the vars Cargo set, and argv (a `lust-core` rustc wrapper left out).
 fn printed_commands(stderr: &str) -> Vec<(Vec<(String, String)>, Vec<String>)> {
@@ -758,6 +808,7 @@ fn printed_commands(stderr: &str) -> Vec<(Vec<(String, String)>, Vec<String>)> {
         .lines()
         .filter_map(|l| l.trim_start().strip_prefix("Running `")?.strip_suffix('`'))
         .map(|cmd| {
+            if cmd.starts_with("set ") { return windows_printed_command(cmd); }
             let words = shell_words(cmd);
             let n = words.iter().take_while(|w| is_var(w)).count();
             let vars = words[..n].iter().filter_map(|w| w.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
@@ -796,7 +847,7 @@ fn compile_dep_info(argv: &[String], script: &Path) -> Option<(PathBuf, Vec<Path
     let (mut files, mut cur, mut chars) = (Vec::new(), String::new(), deps.chars());
     while let Some(c) = chars.next() {
         match c {
-            '\\' => cur.extend(chars.next()),
+            '\\' if chars.clone().next().is_some_and(|c| c == ' ' || c == '\\') => cur.extend(chars.next()),
             ' ' => files.push(std::mem::take(&mut cur)),
             c => cur.push(c),
         }
@@ -1043,6 +1094,16 @@ mod tests {
         assert_eq!(back.holds(&cache, Some(&base)), Holds::No, "a file gone from OUT_DIR is stale");
         assert!(Record::decode("junk").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_cargo_commands_preserve_paths_and_environment() {
+        let line = r#"Running `set CARGO_MANIFEST_DIR=C:\work\pkg&& set EMPTY=""&& set PATH="C:\Program Files\tools;C:\bin"&& "C:\Program Files\Rust\rustc.exe" --crate-name build_script_build build.rs --out-dir "C:\work\target dir"`"#;
+        let printed = printed_commands(line);
+        assert_eq!(printed.len(), 1);
+        assert_eq!(printed[0].0[0], ("CARGO_MANIFEST_DIR".into(), r"C:\work\pkg".into()));
+        assert_eq!(printed[0].0[1], ("EMPTY".into(), "".into()));
+        assert_eq!(printed[0].1, [r"C:\Program Files\Rust\rustc.exe", "--crate-name", "build_script_build", "build.rs", "--out-dir", r"C:\work\target dir"]);
     }
 
     /// Real Cargo runs (a package with no dependencies, offline): the script

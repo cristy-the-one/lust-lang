@@ -9979,7 +9979,9 @@ mod close_name_tests {
         assert_eq!(edit_distance("hexa", "hex"), 1);
         assert_eq!(edit_distance("", "abc"), 3);
         assert_eq!(module_name_fix("hexa", "lattice", &["along", "hex", "rect"]), "Did you mean `hex`? `lattice` has: along, hex, rect.");
-        assert_eq!(module_name_fix("rectt", "geom2d", &["rect", "regular", "rounded_rect"]), "Did you mean `rect` or `regular`? `geom2d` has: rect, regular, rounded_rect.");
+        // `rectt` shares only `re` with `regular`, and their distance exceeds 5/3.
+        assert_eq!(module_name_fix("rectt", "geom2d", &["rect", "regular", "rounded_rect"]), "Did you mean `rect`? `geom2d` has: rect, regular, rounded_rect.");
+        assert!(module_name_fix("regt", "geom2d", &["regular"]).starts_with("Did you mean `regular`?"), "three-letter prefix qualifies independently of distance");
         assert_eq!(module_name_fix("zzz", "m", &["a"]), "`m` has: a.");
         assert_eq!(module_name_fix("x", "m", &[]), "Check the spelling, or import the item from the module that defines it.");
         let many: Vec<String> = (0..30).map(|i| format!("f{i:02}")).collect();

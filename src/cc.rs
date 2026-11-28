@@ -560,10 +560,10 @@ fn preprocessed_kept_in(work: &Path, name: &str, c_text: &str, words: &[String],
     // The rule's prerequisites: the headers, and the input itself ("<stdin>", or zig's temp
     // copy of stdin), which is not one. A header that cannot be read keeps nothing.
     let mut rec = format!("{inputs}\n");
-    for h in rule.split_once(": ").map_or("", |(_, r)| r).replace("\\\n", " ").split_whitespace().filter(|h| !h.contains("stdin")) {
+    for h in dependency_paths(&rule).iter().filter(|h| !h.contains("stdin")) {
         match header(h) {
             Some(d) => rec.push_str(&format!("{d}\t{h}\n")),
-            None => { #[cfg(test)] eprintln!("unreadable preprocessor dependency: {h:?}; rule={rule:?}"); return Some(bytes); },
+            None => return Some(bytes),
         }
     }
     let tmp = |p: &Path| PathBuf::from(format!("{}.tmp{}", p.display(), std::process::id()));
@@ -571,6 +571,24 @@ fn preprocessed_kept_in(work: &Path, name: &str, c_text: &str, words: &[String],
         let _ = std::fs::write(tmp(&deps), rec).and_then(|_| std::fs::rename(tmp(&deps), &deps));
     }
     Some(bytes)
+}
+
+/// The first make rule's prerequisites. GCC on Windows emits CRLF continuations
+/// and escapes spaces, while ordinary backslashes in native paths stay literal.
+fn dependency_paths(rule: &str) -> Vec<String> {
+    let rule = rule.replace("\\\r\n", " ").replace("\\\n", " ");
+    let deps = rule.lines().next().and_then(|l| l.split_once(": ")).map_or("", |(_, d)| d);
+    let (mut paths, mut path, mut chars) = (Vec::new(), String::new(), deps.chars().peekable());
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek().is_some_and(|c| c.is_whitespace() || matches!(c, '\\' | '#')) => path.extend(chars.next()),
+            '$' if chars.peek() == Some(&'$') => { chars.next(); path.push('$'); }
+            c if c.is_whitespace() => { if !path.is_empty() { paths.push(std::mem::take(&mut path)); } }
+            c => path.push(c),
+        }
+    }
+    if !path.is_empty() { paths.push(path); }
+    paths
 }
 
 /// The flags of an LLVM unit's own compile (its IR plus its C half's bitcode).
@@ -1477,7 +1495,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("lust-pre-kept-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let inc = dir.join("inc");
+        let inc = dir.join("inc with spaces");
         std::fs::create_dir_all(&inc).unwrap();
         std::fs::write(inc.join("t.h"), "#define T 1\n").unwrap();
         let text = "#include <t.h>\nint t = T + X;\n";

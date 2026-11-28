@@ -147,7 +147,7 @@ The daemon exits after 30 idle minutes (`LUST_DAEMON_IDLE`, for example `10m`; `
 
 ## Build and use
 
-Linux x86_64, Windows x86_64 (MSVC, Windows 10 or 11, PowerShell 7), and macOS arm64 (Apple Silicon, macOS 14 or newer). The daemon listens on a Unix socket on Linux and macOS, and on `127.0.0.1` on Windows (the socket path is a one-line address file). macOS x86_64 is not supported yet: CI runs the gate on `macos-15-intel` for pushes to `next`, as a job that cannot fail the run, to find what breaks there.
+Linux x86_64, Windows x86_64 (MSVC, Windows 10 or 11, PowerShell 7), and macOS arm64 (Apple Silicon, macOS 14 or newer). The daemon listens on a Unix socket on Linux and macOS, and on `127.0.0.1` on Windows (the socket path is a one-line address file). macOS x86_64 uses the native `macos-15-intel` runner and the same required gate as arm64. Releases include `lust-<version>-x86_64-macos.tar.gz` and its `.sha256`, with the same layout as arm64.
 
 ### From the release
 

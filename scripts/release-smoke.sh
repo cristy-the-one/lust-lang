@@ -7,6 +7,12 @@
 set -euo pipefail
 pkg=${1:?usage: release-smoke.sh <package.tar.gz>}
 pkg=$(cd "$(dirname "$pkg")" && pwd)/$(basename "$pkg")
+interface_out=$pkg.interface.json
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$(dirname "$pkg")" && sha256sum -c "$(basename "$pkg").sha256")
+else
+  (cd "$(dirname "$pkg")" && shasum -a 256 -c "$(basename "$pkg").sha256")
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 tar xzf "$pkg" -C "$work"
@@ -29,10 +35,35 @@ fn main() {
 RS
 want='hello {"sum": 10}'
 "$lust" --version
+"$lust" capabilities --json > capabilities.json
+python3 -c 'import json,sys; json.dump(json.load(open("capabilities.json"))["interface"], open(sys.argv[1], "w"), sort_keys=True)' "$interface_out"
+if [ "$(uname -s)" = Darwin ]; then
+  arch=$(uname -m)
+  for binary in "$lust" "$root/bin/lust-core" "$root/lib/lust/tcc/bin/tcc"; do
+    file "$binary" | grep -q "Mach-O.*$arch" || { echo "release-smoke: wrong architecture: $binary" >&2; exit 1; }
+  done
+fi
 "$lust" check hello.rs
 got=$("$lust" run hello.rs)
 [ "$got" = "$want" ] || { echo "release-smoke: lust run printed: $got" >&2; exit 1; }
 "$lust" build hello.rs -o hello
 got=$(./hello)
 [ "$got" = "$want" ] || { echo "release-smoke: the built program printed: $got" >&2; exit 1; }
+# Compile with the package's sandbox and compare floating-point bytes with
+# rustc on the same architecture (the recipe runtime uses these operations).
+cat > trig.rs <<'RS'
+fn main() {
+    for x in [-1.25f64, -0.5, 0.0, 0.125, 0.75, 1.5] {
+        println!("{} {} {}", x.sin().to_bits(), x.cos().to_bits(), x.tan().to_bits());
+    }
+}
+RS
+rustc --edition=2024 trig.rs -o trig-oracle
+"$lust" build --sandbox trig.rs -o trig
+if [ "$(uname -s)" = Darwin ]; then
+  file ./trig | grep -q "Mach-O.*$(uname -m)"
+fi
+./trig-oracle > oracle.out
+./trig > lust.out
+cmp oracle.out lust.out
 echo "release-smoke: $(basename "$pkg") ok"

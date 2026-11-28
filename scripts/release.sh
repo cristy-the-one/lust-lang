@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the release package of this host: dist/lust-<version>-x86_64-linux.tar.gz on Linux
-# x86_64, dist/lust-<version>-aarch64-macos.tar.gz on Apple silicon.
+# x86_64, and dist/lust-<version>-{aarch64,x86_64}-macos.tar.gz on macOS.
 # The Windows package is scripts/release.ps1 (dist/lust-<version>-x86_64-windows.zip).
 #
 #   scripts/release.sh            # cargo build --release, then pack and print the sha256
@@ -25,7 +25,8 @@ version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 case "$(uname -sm)" in
   "Linux x86_64") platform=x86_64-linux ;;
   "Darwin arm64") platform=aarch64-macos ;;
-  *) echo "release.sh: only linux x86_64 and macOS arm64 are packaged (Windows: scripts/release.ps1)" >&2; exit 2 ;;
+  "Darwin x86_64") platform=x86_64-macos ;;
+  *) echo "release.sh: only linux x86_64 and macOS arm64/x86_64 are packaged (Windows: scripts/release.ps1)" >&2; exit 2 ;;
 esac
 tcc=${LUST_TCC_HOME:-$root/third_party/tcc}
 [ -x "$tcc/bin/tcc" ] && [ -f "$tcc/lib/tcc/libtcc1.a" ] || { echo "release.sh: no tcc in $tcc (run scripts/build-tcc.sh)" >&2; exit 2; }

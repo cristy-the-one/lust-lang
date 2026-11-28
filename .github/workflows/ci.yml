@@ -181,7 +181,7 @@ jobs:
             dist/*.sha256
 
   # GitHub-hosted macOS is arm64 (macos-latest). x86_64 macOS has its own
-  # job at the end of this file, which is not part of the gate yet.
+  # required job at the end of this file.
   # A queued arm64 job that never gets a runner is cancelled after about
   # 15 minutes ("not acquired by Runner of type hosted"). That is runner
   # capacity, not a build failure; re-run the job.
@@ -253,15 +253,10 @@ jobs:
           path: ci-failures.txt
           if-no-files-found: ignore
 
-  # Intel macOS: a first look, not part of the gate. Nothing in lust refuses
-  # x86_64 macOS, and nobody has run it there. `macos-15-intel` is the last
-  # hosted Intel image. The job cannot fail a run (`continue-on-error`), and
-  # it skips pull requests: it runs on pushes to next and main and by hand,
-  # and its failure list is the artifact `ci-failures-macos-x86_64`.
+  # Native Intel: same required gate as arm64; no cross compiler or Rosetta.
   macos-x86_64:
     needs: scope
-    if: github.event_name != 'pull_request' && needs.scope.outputs.heavy != 'false'
-    continue-on-error: true
+    if: needs.scope.outputs.heavy != 'false'
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
@@ -308,6 +303,13 @@ jobs:
           LUST_GATE_FILTER: ${{ github.event.inputs.gate_filter }}
           LUST_OPT_CORPUS: "1"
         run: bash scripts/ci.sh
+      - name: Publish gate failures
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: bash scripts/publish-ci-failures.sh
       - name: Upload gate failure list
         if: failure()
         uses: actions/upload-artifact@v4

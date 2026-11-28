@@ -576,7 +576,6 @@ fn fresh_record(manifest_dir: &Path, cache_dir: &Path, script: &Path, env: Clien
             let c = rec.compile.as_ref()?;
             let (bin, sources, vars) = replay(c, rec.rustc.as_deref(), script, cache_dir, env)?;
             if bin != c.bin {
-                #[cfg(test)] eprintln!("buildscript replay hash changed: {} -> {}", c.bin, bin);
                 return None;
             }
             rec.sources = source_hashes(sources, script);
@@ -651,17 +650,8 @@ fn replay(c: &Compile, rustc: Option<&Path>, script: &Path, cache_dir: &Path, en
         cmd.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
     }
     cmd.envs(c.vars.iter().map(|(k, v)| (k, v)));
-    #[cfg(test)] cmd.stderr(std::process::Stdio::inherit());
     let made = cmd.status().is_ok_and(|s| s.success()).then(|| {
         let bin = std::fs::read(scratch.join(format!("build_script_build{}{}", extra_filename(&argv), std::env::consts::EXE_SUFFIX))).ok()?;
-        #[cfg(test)] {
-            let old = cache_dir.join("last-replay.exe");
-            if let Ok(before) = std::fs::read(&old) {
-                let diff: Vec<_> = before.iter().zip(&bin).enumerate().filter(|(_, (a,b))| a != b).take(48).map(|(i,(a,b))| (i,*a,*b)).collect();
-                eprintln!("replay binary lengths {} -> {}, first differences {:?}", before.len(), bin.len(), diff);
-            }
-            let _ = std::fs::write(old, &bin);
-        }
         let (_, sources, vars) = compile_dep_info(&argv, script)?;
         Some((hash_parts(&[&bin]), sources, vars))
     });
@@ -765,9 +755,17 @@ fn shell_words(s: &str) -> Vec<String> {
 /// except immediately before a quote (the Windows argv quoting rule).
 fn windows_words(text: &str) -> Vec<String> {
     let mut chars = text.chars().peekable();
-    let (mut words, mut word, mut quoted, mut started) = (Vec::new(), String::new(), false, false);
+    let (mut words, mut word, mut quoted, mut started, mut single_style) = (Vec::new(), String::new(), false, false, false);
     while let Some(c) = chars.next() {
         match c {
+            // Cargo under MSYS single-quotes arguments, but leaves the
+            // executable's native backslashes literal.
+            '\'' if !quoted && (!started || single_style) => {
+                started = true;
+                single_style = true;
+                for c in chars.by_ref() { if c == '\'' { break; } word.push(c); }
+            }
+            '\\' if single_style && chars.peek() == Some(&'\'') => { chars.next(); word.push('\''); }
             '\\' => {
                 started = true;
                 let mut n = 1;
@@ -780,7 +778,7 @@ fn windows_words(text: &str) -> Vec<String> {
             }
             '"' => { quoted = !quoted; started = true; }
             c if c.is_whitespace() && !quoted => {
-                if started { words.push(std::mem::take(&mut word)); started = false; }
+                if started { words.push(std::mem::take(&mut word)); started = false; single_style = false; }
             }
             c => { word.push(c); started = true; }
         }
@@ -792,14 +790,22 @@ fn windows_words(text: &str) -> Vec<String> {
 fn windows_printed_command(mut cmd: &str) -> (Vec<(String, String)>, Vec<String>) {
     let mut vars = Vec::new();
     while let Some(assignment) = cmd.strip_prefix("set ") {
-        let mut quoted = false;
+        let (mut quote, mut escaped) = (None, false);
+        let posix = assignment.split_once('=').is_some_and(|(_, v)| v.starts_with('\''));
         let end = assignment.char_indices().find_map(|(i, c)| {
-            if c == '"' { quoted = !quoted; }
-            (!quoted && assignment[i..].starts_with("&&")).then_some(i)
+            if escaped { escaped = false; return None; }
+            if posix && quote != Some('\'') && c == '\\' { escaped = true; return None; }
+            if Some(c) == quote { quote = None; }
+            else if quote.is_none() && matches!(c, '\'' | '"') { quote = Some(c); }
+            (quote.is_none() && assignment[i..].starts_with("&&")).then_some(i)
         });
         let Some(end) = end else { break };
         if let Some((k, v)) = assignment[..end].split_once('=') {
-            vars.push((k.to_string(), v.trim_matches('"').to_string()));
+            // Under MSYS, Cargo combines `set ...&&` with POSIX-quoted
+            // environment values. Native cmd.exe output uses double quotes.
+            let value = if v.starts_with('\'') { shell_words(v).into_iter().next().unwrap_or_default() }
+                        else { v.trim_matches('"').to_string() };
+            vars.push((k.to_string(), value));
         }
         cmd = assignment[end + 2..].trim_start();
     }
@@ -968,7 +974,6 @@ fn run_through_cargo(manifest_dir: &Path, script: &Path, cache_dir: &Path, env: 
     });
     let rustc = run.and_then(|(vars, _)| vars.iter().find(|(k, _)| k == "RUSTC")).map(|(_, v)| PathBuf::from(v));
     let dep = compile.and_then(|(_, argv)| compile_dep_info(argv, script));
-    #[cfg(test)] eprintln!("buildscript capture: compile={}, run={}, dep={}", compile.is_some(), run.is_some(), dep.is_some());
     let (sources, compile_vars) = dep.clone().map(|(_, f, v)| (f, v)).unwrap_or_default();
     // The compile, replayed once now: its binary's hash, for the next check.
     let compile = compile.zip(dep).and_then(|((vars, argv), (cwd, _, _))| {
@@ -1115,6 +1120,11 @@ mod tests {
         assert_eq!(printed[0].0[0], ("CARGO_MANIFEST_DIR".into(), r"C:\work\pkg".into()));
         assert_eq!(printed[0].0[1], ("EMPTY".into(), "".into()));
         assert_eq!(printed[0].1, [r"C:\Program Files\Rust\rustc.exe", "--crate-name", "build_script_build", "build.rs", "--out-dir", r"C:\work\target dir"]);
+        let msys = r#"Running `set CARGO_MANIFEST_DIR='C:\work pkg'&& set MODE='a&&b'\''s'&& "C:\Program Files\Rust\rustc.exe" build.rs --check-cfg 'cfg(feature, values())' 'O'\''Neil'`"#;
+        let printed = printed_commands(msys);
+        assert_eq!(printed[0].0, [("CARGO_MANIFEST_DIR".into(), r"C:\work pkg".into()), ("MODE".into(), "a&&b's".into())]);
+        assert_eq!(printed[0].1, [r"C:\Program Files\Rust\rustc.exe", "build.rs", "--check-cfg", "cfg(feature, values())", "O'Neil"]);
+
     }
 
     /// Real Cargo runs (a package with no dependencies, offline): the script

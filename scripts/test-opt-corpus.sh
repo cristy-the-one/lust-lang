@@ -97,6 +97,23 @@ EOF
     ;;
 esac
 cd "$work/lime"
+# The corpus imports lime's own packages (fflate, from mcp/session and src).
+# The clone is source only; install from package-lock.json before Node runs.
+# lime's package.json has no install script. --ignore-scripts skips lifecycle
+# scripts such as Playwright's browser download, which this step does not run.
+if [ ! -f package.json ] || [ ! -f package-lock.json ]; then
+  echo "opt-corpus: lime checkout has no package.json and package-lock.json" >&2
+  exit 1
+fi
+npm_bin=$(command -v npm || command -v npm.cmd || true)
+if [ -z "$npm_bin" ]; then
+  echo "opt-corpus: npm is required to install lime's dependencies" >&2
+  exit 1
+fi
+if ! "$npm_bin" ci --ignore-scripts --no-audit --no-fund; then
+  echo "opt-corpus: npm ci failed" >&2
+  exit 1
+fi
 # One daemon for the corpus, in this temp tree, so it dies with the script's
 # process group when the shell exits only if we kill it. Kill it ourselves.
 export LUST_DAEMON_SOCKET=$work/corpus.sock

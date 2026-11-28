@@ -151,7 +151,12 @@ jobs:
           from pathlib import Path
           arm = json.loads(Path('packages/macos-arm64.interface.json').read_text())
           intel = json.loads(Path('packages/macos-x86_64.interface.json').read_text())
+          # The build fingerprint hashes the native TinyCC binaries (build.rs).
+          # Compare the entire CLI contract, retaining each native build as evidence.
+          builds = [arm.pop('build'), intel.pop('build')]
+          assert all(isinstance(b, str) and b for b in builds), 'missing native build fingerprint'
           assert arm == intel, 'packaged macOS CLI interfaces differ'
+          print('native build fingerprints:', *builds)
           print('packaged Intel and arm64 interfaces match')
           PY
 

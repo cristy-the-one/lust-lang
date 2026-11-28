@@ -1302,8 +1302,13 @@ mod tests {
         let main = "int f(void);\nint g(void);\nint main(void) {\n  return f() + g();\n}\n";
         let (f, g) = ("int f(void) {\n  return 3;\n}\n", "int g(void) {\n  return 4;\n}\n");
         let units = || vec![UnitIn::text("u0", main.into()), UnitIn::text("u1", f.into()), UnitIn::text("u2", g.into())];
+        // Mach-O ad-hoc signatures contain the output basename. Compare
+        // the same program name under different directories, not identifiers a/b.
+        let (a, b) = (root.join("plain/prog"), root.join("streamed/prog"));
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
         let plain = crate::driver::cache::Cache::at(&root.join("c1"));
-        super::build(&units(), &spec, &root.join("a"), false, Some(&plain), &root.join("w1")).unwrap();
+        super::build(&units(), &spec, &a, false, Some(&plain), &root.join("w1")).unwrap();
         // The stream's cache already holds g's object (a build of another main and g): u2 is a
         // hit, u1 a miss the stream compiles, u0 a miss build compiles.
         let streamed = crate::driver::cache::Cache::at(&root.join("c2"));
@@ -1312,10 +1317,10 @@ mod tests {
         let stream = super::Stream::start(&spec.triple, false, Some(crate::driver::cache::Cache::at(&root.join("c2"))), root.join("w2")).expect("host compiler must start a stream after spec_for succeeds");
         stream.add("u1", f);
         stream.add("u2", g);
-        let r = super::build_with(&units(), &spec, &root.join("b"), false, Some(&streamed), &root.join("w2"), Some(stream)).unwrap();
+        let r = super::build_with(&units(), &spec, &b, false, Some(&streamed), &root.join("w2"), Some(stream)).unwrap();
         assert!(r.contains("3 units (1 from cache"), "u2 hit, u1 compiled by the stream, u0 by build: {r}");
-        assert_eq!(std::fs::read(root.join("a")).unwrap(), std::fs::read(root.join("b")).unwrap(), "the same binary");
-        assert_eq!(std::process::Command::new(root.join("b")).status().ok().and_then(|s| s.code()), Some(7));
+        assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap(), "the same binary");
+        assert_eq!(std::process::Command::new(&b).status().ok().and_then(|s| s.code()), Some(7));
         let _ = std::fs::remove_dir_all(&root);
     }
 

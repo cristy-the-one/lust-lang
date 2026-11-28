@@ -578,7 +578,8 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(run.status.success(), "run failed: {}", String::from_utf8_lossy(&run.stderr));
         let want = "drop 12 b=2\ndrop 11 b=2\ndrop 22 b=2\ndrop 21 b=2\nmain exit\ndrop 1 b=0\n";
-        // This harness uses C text-mode stdout on Windows; assert destructor order independent of CRLF.
-        assert_eq!(String::from_utf8(run.stdout).unwrap().replace("\r\n", "\n"), want);
+        // The C harness uses native text-mode stdout; retain an exact byte comparison.
+        let want = if cfg!(windows) { want.replace("\n", "\r\n") } else { want.to_string() };
+        assert_eq!(String::from_utf8(run.stdout).unwrap(), want);
     }
 }

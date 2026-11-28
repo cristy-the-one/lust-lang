@@ -240,7 +240,12 @@ fn forget_used(dir: &Path) {
 /// family): such a request never enters this cache, since its key
 /// cannot see env vars or included files (added for W-MACRO).
 fn src_reads_outside(src: &[u8]) -> bool {
-    const NEEDLES: &[&[u8]] = &[b"env!", b"option_env!", b"include!", b"include_str!", b"include_bytes!"];
+    // Rust permits arbitrary trivia between a macro name and `!`. Searching
+    // for `include_str!` misses `include_str /* comment */ !`, allowing a
+    // whole-request hit after the included file changes. Conservatively match
+    // the name families, including option_env/include_bytes, without lexing
+    // the source on the cache path. False positives only cost a cache miss.
+    const NEEDLES: &[&[u8]] = &[b"env", b"include"];
     NEEDLES.iter().any(|n| src.windows(n.len()).any(|w| w == *n))
 }
 
@@ -523,6 +528,17 @@ fn decode_response(b: &[u8]) -> Option<Response> {
 mod tests {
     use super::*;
     use crate::protocol::SessionKey;
+
+    #[test]
+    fn outside_input_macros_allow_trivia_before_bang() {
+        for name in ["env", "option_env", "include", "include_str", "include_bytes"] {
+            for gap in ["", " ", "\n", "/* gap */", "// gap\n"] {
+                let src = format!("fn main() {{ {name}{gap}!(\"input\"); }}");
+                assert!(src_reads_outside(src.as_bytes()), "{src}");
+            }
+        }
+        assert!(!src_reads_outside(b"fn main() { println!(\"hello\"); }"));
+    }
 
     fn req(cmd: Cmd, json: bool, debug: bool) -> Request {
         Request {

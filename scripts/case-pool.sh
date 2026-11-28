@@ -6,6 +6,8 @@
 #                        it off, as the landing gate does). Only rustc's side is cached, never
 #                        lust's.
 #   CASE_TIMEOUT seconds per compile (default 30), RUN_TIMEOUT per run (default 10).
+#   A fixture whose first line is `// run-serial` drains the pool and runs alone,
+#   with those same time limits (for exhaustive CPU-bound runtime oracles).
 #   RETRY_CASE_TIMEOUT seconds for the solo rerun of a case whose lust compile timed
 #                        out (default 6x CASE_TIMEOUT; see run_lust and run_all).
 #   DIFFTEST_SHARD       <k>/<n>: run only the matching cases whose index i (0-based, in run_all
@@ -171,7 +173,7 @@ run_all() {
       ok | unsupported) [ -f .lust-timeout ] || find . -mindepth 1 -maxdepth 1 ! -name log ! -name log.retry ! -name st -exec rm -rf {} + ;;
     esac
   }
-  local f name i=0 m=0 running=0 st
+  local f name first serial i=0 m=0 running=0 st
   local names=() files=()
   rm -rf "$work/c"
   for f in "$@"; do
@@ -192,6 +194,14 @@ run_all() {
     fi
     m=$((m + 1))
     (( (m - 1) % shard_n == shard_k )) || continue
+    first=""
+    IFS= read -r first <"$f" || true
+    serial=0
+    if [ "${first%$'\r'}" = '// run-serial' ]; then
+      wait
+      running=0
+      serial=1
+    fi
     if [ $running -ge "$jobs" ]; then wait -n; running=$((running - 1)); fi
     mkdir -p "$work/c/$i"
     (
@@ -201,6 +211,7 @@ run_all() {
       tidy
     ) >"$work/c/$i/log" 2>&1 &
     names+=("$name"); files+=("$f"); i=$((i + 1)); running=$((running + 1))
+    if [ "$serial" -eq 1 ]; then wait; running=0; fi
   done
   wait
   # Solo reruns of timed-out cases, in case order, before any result is read.

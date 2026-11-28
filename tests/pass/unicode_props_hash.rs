@@ -1,3 +1,6 @@
+// run-serial
+// This exhaustive scan takes ~5s alone on hosted Intel Macs; isolate it from
+// parallel compiler work while retaining the normal 10s runtime bound.
 // Every Unicode scalar (all 0x110000 code points) through the Unicode
 // char predicates, to_digit/is_digit, the trim family, and the Debug
 // forms of char and str, folded into FNV hashes difftest compares with

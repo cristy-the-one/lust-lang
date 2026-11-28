@@ -1205,7 +1205,7 @@ mod tests {
     /// are its own.
     #[test]
     fn macro_made_fns_belong_to_their_unit() {
-        let Ok(spec) = super::super::spec_for(crate::protocol::host_triple()) else { return };
+        let spec = match super::super::spec_for(crate::protocol::host_triple()) { Ok(spec) => spec, Err(reason) => { eprintln!("SKIP {}:{}: {reason}", module_path!(), line!()); return; } };
         let c = "#include <stddef.h>\n#define MK(n) int lust_##n(void) { return 0; }\nMK(a)\nint visible(void) {\n  return 1;\n}\n";
         let pre = super::super::preprocessed(c, &spec.cmd, &super::super::cflags(false), false);
         let d = unit_defs(&[("u2.c".to_string(), &definitions_of(c), pre.as_deref())], true);

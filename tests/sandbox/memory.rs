@@ -29,6 +29,18 @@ fn main() {
             }
             println!("entries {}", m.len());
         }
+        // 32 MiB blocks of one repeated non-zero byte, held. A 1024 MiB
+        // limit stops this at or before block 33. The byte is written
+        // (a zero fill would stay untouched and uncounted); macOS may
+        // then compress it out of the resident set.
+        "repeat" => {
+            let mut keep: Vec<Vec<u8>> = Vec::new();
+            for i in 1..=40usize {
+                keep.push(vec![1u8; 32 << 20]);
+                println!("{i}");
+            }
+            println!("held {}", keep.len());
+        }
         // 2 GiB requested in turn, 1 MiB held at a time.
         "churn" => {
             let mut total = 0usize;

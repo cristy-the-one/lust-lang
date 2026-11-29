@@ -134,7 +134,15 @@ static uint64_t lust_mem_peak(void) {
     lust_task_vm_info info;
     unsigned int count = sizeof info / sizeof(unsigned int);
     memset(&info, 0, sizeof info);
-    if (task_info(mach_task_self_, 22, &info, &count) != 0) return 0;
+    if (task_info(mach_task_self_, 22, &info, &count) != 0) {
+        /* A zero here compares as under every limit, so the stop
+           never comes and --max-memory is off. Peak resident set is
+           the measure this read before the footprint call, and it
+           still bounds the process. Darwin reports ru_maxrss in bytes. */
+        struct rusage u;
+        if (getrusage(RUSAGE_SELF, &u)) return 0;
+        return (uint64_t)u.ru_maxrss;
+    }
     return info.phys_footprint;
 #else
     struct rusage u;

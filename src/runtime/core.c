@@ -60,17 +60,19 @@ void lust_oom_size(uint64_t n) LUST_BODY({
    process has held more than N bytes. main sets the limit before anything
    runs (cgen `main_unit`); with no limit a note is one test of a global.
 
-   The measure is the operating system's own peak for the process, not a
-   count of the bytes the runtime handed out: frees with no size, blocks
-   the C library allocates for itself and allocator overhead all make a
-   count drift, and the peak is what a host that polls the process reads
-   (peak resident set on Linux and macOS, peak commit charge on Windows).
+   The measure is the operating system's account of what the process
+   holds, not a count of the bytes the runtime handed out: frees with no
+   size, blocks the C library allocates for itself and allocator overhead
+   all make a count drift. Linux reads the peak resident set, macOS the
+   task's physical footprint (below), Windows the peak commit charge.
    It is read after an allocation, once per `step` bytes requested (a 64th
    of the limit), so the program stops within about that much of the limit.
    One request above the limit stops at once, before it is made.
 
    Memory the program has reserved and not yet touched is not held on
-   Linux and macOS; pages it touches later count at its next allocation. */
+   Linux and macOS; pages it touches later count at its next allocation.
+   On macOS, pages it did touch still count after the compressor takes
+   them: they leave the resident set and stay in the footprint. */
 #ifdef LUST_IMPL
 #ifndef _WIN32
 #include <sys/resource.h>
@@ -78,6 +80,39 @@ void lust_oom_size(uint64_t n) LUST_BODY({
 static uint64_t lust_mem_limit_v; /* 0: no limit */
 static uint64_t lust_mem_step_v;
 static uint64_t lust_mem_since_v;
+#ifdef __APPLE__
+/* task_vm_info through phys_footprint (rev1). arm64 and x86_64 Darwin
+   share this layout: mach_vm_size_t is 8 bytes, integer_t is 4, and the
+   two integer_t fields sit between 8-byte fields, so nothing is padded.
+   TASK_VM_INFO is 22. The rev1 count is 38 natural_t words (152 / 4);
+   the kernel fills phys_footprint for that count and copies only those
+   words back. */
+typedef struct {
+    uint64_t virtual_size;
+    int32_t region_count;
+    int32_t page_size;
+    uint64_t resident_size;
+    uint64_t resident_size_peak;
+    uint64_t device;
+    uint64_t device_peak;
+    uint64_t internal;
+    uint64_t internal_peak;
+    uint64_t external;
+    uint64_t external_peak;
+    uint64_t reusable;
+    uint64_t reusable_peak;
+    uint64_t purgeable_volatile_pmap;
+    uint64_t purgeable_volatile_resident;
+    uint64_t purgeable_volatile_virtual;
+    uint64_t compressed;
+    uint64_t compressed_peak;
+    uint64_t compressed_lifetime;
+    uint64_t phys_footprint;
+} lust_task_vm_info;
+typedef char lust_task_vm_info_ok[(sizeof(lust_task_vm_info) == 152 && offsetof(lust_task_vm_info, phys_footprint) == 144) ? 1 : -1];
+extern unsigned int mach_task_self_;
+int task_info(unsigned int task, unsigned int flavor, void *info, unsigned int *count);
+#endif
 static uint64_t lust_mem_peak(void) {
 #ifdef _WIN32
     /* PROCESS_MEMORY_COUNTERS, by name from kernel32 (Windows 7 and later):
@@ -88,14 +123,23 @@ static uint64_t lust_mem_peak(void) {
     lust_pmc c;
     c.cb = sizeof c;
     return f && f(GetCurrentProcess(), &c, sizeof c) ? (uint64_t)c.peak_pagefile : 0;
+#elif defined(__APPLE__)
+    /* This limit runs inside the sandboxed program and measures that
+       task. mach_task_self_ is the same process getrusage(RUSAGE_SELF)
+       read; there is no child to look up with proc_pid_rusage.
+       phys_footprint counts anonymous pages the compressor is holding
+       for the task. Those pages have left the resident set, so a
+       resident-set reading stays under the limit while a buffer of one
+       repeated byte is still held. */
+    lust_task_vm_info info;
+    unsigned int count = sizeof info / sizeof(unsigned int);
+    memset(&info, 0, sizeof info);
+    if (task_info(mach_task_self_, 22, &info, &count) != 0) return 0;
+    return info.phys_footprint;
 #else
     struct rusage u;
     if (getrusage(RUSAGE_SELF, &u)) return 0;
-#ifdef __APPLE__
-    return (uint64_t)u.ru_maxrss; /* bytes */
-#else
     return (uint64_t)u.ru_maxrss * 1024; /* kilobytes */
-#endif
 #endif
 }
 void lust_print_flush(void);

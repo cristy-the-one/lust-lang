@@ -58,20 +58,24 @@ suffix: `64K`, `512M`, `1G`. The program stops, as the table above shows,
 when its process has held more memory than that. The flag needs
 `--sandbox`, and a limit is its own daemon session, like `--sandbox`.
 
-What is measured is the operating system's peak for the process: the peak
-resident set on Linux and macOS, the peak commit charge on Windows. That
-is the number a host reads when it polls the process, so a host cap and
-this one agree. The runtime reads it after an allocation, once for every
-64th of the limit the program asks for, so the stop comes within about
-that much of the limit. A single request above the whole limit stops
-before it is made.
+What is measured is the operating system's account of what the process
+holds. Linux reads the peak resident set. macOS reads the task's physical
+footprint (`task_info` with `TASK_VM_INFO`, the `phys_footprint` field),
+which counts pages the compressor is holding for the task; those pages
+have left the resident set. Windows reads the peak commit charge. A host
+that polls the same account sees the number this limit uses. The runtime
+reads it after an allocation, once for every 64th of the limit the
+program asks for, so the stop comes within about that much of the limit.
+A single request above the whole limit stops before it is made.
 
 Limits of the limit:
 
 - The check runs when the program allocates. On Linux and macOS, memory a
   program reserved and did not touch is not held yet; if it touches those
-  pages later and allocates nothing more, the stop does not come. A host
-  that must bound that case keeps its own cap as the backstop.
+  pages later and allocates nothing more, the stop does not come. On
+  macOS, pages the program did touch still count after the compressor
+  takes them. A host that must bound the untouched case keeps its own cap
+  as the backstop.
 - Memory the program asked for in turn and gave back does not count:
   only what the process held at once.
 - The stack is not part of this limit. A stack overflow is its own stop

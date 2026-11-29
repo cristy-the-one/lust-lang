@@ -126,6 +126,25 @@ if lust_to build --sandbox --max-memory 64M "$root/tests/sandbox/memory.rs" -o "
 else
   report bad memory-builds "$(head -3 "$work/mem.err")"
 fi
+# 32 MiB blocks of one repeated byte under a 1024 MiB limit. The stop is
+# at or before block 33 on every platform: Linux by peak resident set,
+# macOS by physical footprint (compressed pages still count), Windows by
+# peak commit. The loop caps at 40 so a missed stop stays a failed case.
+if lust_to build --sandbox --max-memory 1024M "$root/tests/sandbox/memory.rs" -o "$work/mem1k" >"$work/mem.err" 2>&1; then
+  code=$(mem_run "$work/mem1k" repeat)
+  last=$(tail -n 1 "$work/mem.out")
+  if [ "$code" -eq 101 ] \
+    && [ "$(head -n 1 "$work/mem.out")" = before ] \
+    && grep -qx 'error\[L0532\]: this program was built with --max-memory 1073741824 and tried to use more memory' "$work/mem.stderr" \
+    && [ "$last" -ge 1 ] 2>/dev/null && [ "$last" -le 33 ] 2>/dev/null; then
+    echo "memory-repeated-byte: stopped after $last blocks"
+    report ok memory-repeated-byte
+  else
+    report bad memory-repeated-byte "exit $code, last $last, stdout $(cat "$work/mem.out"), stderr $(cat "$work/mem.stderr")"
+  fi
+else
+  report bad memory-repeated-byte-builds "$(head -3 "$work/mem.err")"
+fi
 lust_to build --max-memory 64M "$root/tests/sandbox/memory.rs" -o "$work/x" >/dev/null 2>&1; [ $? -eq 2 ] && report ok memory-needs-sandbox || report bad memory-needs-sandbox "--max-memory without --sandbox should be a usage error"
 lust_to check --sandbox --max-memory 64M "$root/tests/sandbox/memory.rs" >/dev/null 2>&1; [ $? -eq 2 ] && report ok memory-not-on-check || report bad memory-not-on-check "--max-memory on check should be a usage error"
 lust_to build --sandbox --max-memory lots "$root/tests/sandbox/memory.rs" -o "$work/x" >/dev/null 2>&1; [ $? -eq 2 ] && report ok memory-bad-value || report bad memory-bad-value "a bad --max-memory value should be a usage error"

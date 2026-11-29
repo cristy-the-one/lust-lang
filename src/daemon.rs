@@ -1985,6 +1985,12 @@ mod tests {
             std::io::Read::read_exact(&mut ours, &mut byte).unwrap();
             assert_eq!(byte, *b"x", "the watchdog must not consume request data");
             drop(theirs);
+            // Darwin reports the closed peer as readable a moment after the
+            // drop. Poll until that shows, or a second has passed.
+            let started = std::time::Instant::now();
+            while !client_gone(ours.as_raw_fd()) && started.elapsed() < std::time::Duration::from_secs(1) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             assert!(client_gone(ours.as_raw_fd()));
         }
         #[cfg(windows)]

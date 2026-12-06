@@ -20,7 +20,9 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 git clone --depth 1 --filter=blob:none --sparse https://github.com/cristy-the-one/lime-slice.git "$work/lime" >&2
-git -C "$work/lime" sparse-checkout set mcp crates/lime-recipe src >&2
+# src/ imports data that lives in lime's crates (the bearing table that
+# src/model-bearing.ts reads), so those folders come too.
+git -C "$work/lime" sparse-checkout set mcp crates/lime-recipe crates/lime-model-occt/data src >&2
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     # Node's spawnSync will not run a .cmd (EINVAL without shell:true).

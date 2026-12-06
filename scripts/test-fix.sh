@@ -306,14 +306,18 @@ same "deref crlf: fixed program matches rustc" "$d/crlf.rs"
 d=$work/hoist; mkdir -p "$d"
 cat >"$d/pre.rs" <<'RS'
 struct S { v: Vec<u32> }
+struct View<'a>(&'a u32);
 impl S {
     fn len(&self) -> usize { self.v.len() }
     fn bump(&mut self) -> usize { self.v.push(7); self.v.len() }
+    fn bump_x(&mut self, x: &mut usize) -> usize { *x += 1; self.v.push(*x as u32); *x }
     fn first(&self) -> &u32 { &self.v[0] }
+    fn view(&self) -> View<'_> { View(&self.v[0]) }
 }
 fn put(s: &mut S, n: usize) { s.v.push(n as u32); }
 fn put2(s: &mut S, a: usize, b: usize) { s.v.push((a * 10 + b) as u32); }
 fn putr(s: &mut S, r: &u32) { let _ = (s.v.len(), r); }
+fn putv(s: &mut S, v: View<'_>) { let _ = (s.v.len(), v.0); }
 fn side() -> usize { println!("side"); 1 }
 RS
 { cat "$d/pre.rs"; cat <<'RS'; } >"$d/a.rs"
@@ -348,6 +352,21 @@ is "hoist: plain fix writes nothing" "$(cat "$d/b.rs")" "$b_before"
 (cd "$d" && "$lust" fix b.rs --all) >/dev/null 2>&1; is "hoist: fix --all applies it, exit 0" $? 0
 same "hoist: --all fixed program matches rustc" "$d/b.rs"
 
+# A hoisted call that mutates an earlier-read argument: requires --all.
+{ cat "$d/pre.rs"; cat <<'RS'; } >"$d/m.rs"
+fn main() {
+    let mut s = S { v: vec![1] };
+    let mut x = 2;
+    put2(&mut s, x, s.bump_x(&mut x));
+    println!("{:?} {x}", s.v);
+}
+RS
+m_before=$(cat "$d/m.rs")
+(cd "$d" && "$lust" fix m.rs) >/dev/null 2>&1; is "hoist: plain fix leaves a &mut-arg hoist, exit 1" $? 1
+is "hoist: plain fix writes nothing for &mut-arg" "$(cat "$d/m.rs")" "$m_before"
+(cd "$d" && "$lust" fix m.rs --all) >/dev/null 2>&1; is "hoist: fix --all applies &mut-arg hoist, exit 0" $? 0
+same "hoist: --all &mut-arg fixed program matches rustc" "$d/m.rs"
+
 # The hoisted value still borrows `s`: hoisting cannot help, so no edit.
 { cat "$d/pre.rs"; cat <<'RS'; } >"$d/c.rs"
 fn main() {
@@ -360,6 +379,19 @@ out=$( (cd "$d" && "$lust" check c.rs --json) 2>/dev/null )
 case "$out" in *'"code":"L0303"'*'"edits":[]'*) ok "hoist: an escaping borrow gets no edit";; *) bad "hoist: an escaping borrow gets no edit" "$out";; esac
 (cd "$d" && "$lust" fix c.rs --all) >/dev/null 2>&1; is "hoist: fix --all on an escaping borrow, exit 1" $? 1
 is "hoist: escaping borrow, nothing written" "$(cat "$d/c.rs")" "$c_before"
+
+# A struct holding a borrow of `s` (`View<'_>`) also gets no edit.
+{ cat "$d/pre.rs"; cat <<'RS'; } >"$d/v.rs"
+fn main() {
+    let mut s = S { v: vec![1] };
+    putv(&mut s, s.view());
+}
+RS
+v_before=$(cat "$d/v.rs")
+out=$( (cd "$d" && "$lust" check v.rs --json) 2>/dev/null )
+case "$out" in *'"code":"L0303"'*'"edits":[]'*) ok "hoist: an escaping borrowed struct gets no edit";; *) bad "hoist: an escaping borrowed struct gets no edit" "$out";; esac
+(cd "$d" && "$lust" fix v.rs) >/dev/null 2>&1; is "hoist: plain fix on a borrowed struct, exit 1" $? 1
+is "hoist: borrowed struct, nothing written" "$(cat "$d/v.rs")" "$v_before"
 
 # A short-circuit right side: hoisting would run it unconditionally.
 { cat "$d/pre.rs"; cat <<'RS'; } >"$d/d.rs"

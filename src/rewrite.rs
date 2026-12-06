@@ -574,9 +574,12 @@ fn is_place(s: &str) -> bool {
 
 /// An argument whose evaluation has no effect and reads nothing a later
 /// argument could change: a borrow of a place, a literal, a path.
-fn inert(a: &str) -> bool {
+/// `allow_mut` permits `&mut place` (safe as an earlier argument of the
+/// outer call, which only takes the borrow; not as an argument of the
+/// hoisted call, which could mutate a place an earlier argument read).
+fn inert(a: &str, allow_mut: bool) -> bool {
     if let Some(r) = a.strip_prefix("&mut").filter(|r| r.starts_with(char::is_whitespace)) {
-        return is_place(r.trim_start());
+        return allow_mut && is_place(r.trim_start());
     }
     if let Some(r) = a.strip_prefix('&') {
         return is_place(r.trim_start()) && r.trim_start() != "mut";
@@ -588,7 +591,8 @@ fn inert(a: &str) -> bool {
 }
 
 /// A place, or `place.method(inert args)`: one method call, so the argument's
-/// temporaries and effects are those of that call alone.
+/// temporaries and effects are those of that call alone, and none of its
+/// arguments is a `&mut` borrow that could mutate an earlier-read place.
 fn simple_arg(text: &str, (lo, hi): (usize, usize)) -> bool {
     let a = &text[lo..hi];
     if is_place(a) {
@@ -599,7 +603,7 @@ fn simple_arg(text: &str, (lo, hi): (usize, usize)) -> bool {
     if !head.contains('.') || !is_place(head) {
         return false;
     }
-    arg_list(text, lo + p).is_some_and(|l| l.close + 1 == hi && !l.unsure && l.comments.is_empty() && l.args.iter().all(|&(x, y)| inert(&text[x..y])))
+    arg_list(text, lo + p).is_some_and(|l| l.close + 1 == hi && !l.unsure && l.comments.is_empty() && l.args.iter().all(|&(x, y)| inert(&text[x..y], false)))
 }
 
 /// Whether `name` is in `text` as a whole identifier.
@@ -714,7 +718,12 @@ fn hoist(text: &str, loan: (usize, usize), conflict: (usize, usize)) -> Option<H
             }
         }
     };
-    let auto = auto_prefix && list.args[..k].iter().all(|&(x, y)| inert(&text[x..y])) && simple_arg(text, (alo, ahi));
+    let callee_shares_root = callee.contains('.') && {
+        let cr = callee.split('.').next().unwrap_or("");
+        let ar = text[alo..ahi].split(['.', '(']).next().unwrap_or("");
+        !cr.is_empty() && cr == ar
+    };
+    let auto = auto_prefix && !callee_shares_root && list.args[..k].iter().all(|&(x, y)| inert(&text[x..y], true)) && simple_arg(text, (alo, ahi));
     // A fresh name: no `arg` anywhere in the file, so it shadows nothing a
     // later line uses.
     let name = std::iter::once("arg".to_string()).chain((2..100).map(|n| format!("arg{n}"))).find(|n| !has_word(text, n))?;
@@ -970,6 +979,12 @@ fn c_fn() -> u8 { 1 }
         // Not the simple shapes: an edit, not an `auto` one.
         assert_eq!(h("put(&mut s, s.get(&k).len());").unwrap(), ("let arg = s.get(&k).len();\nput(&mut s, arg);".to_string(), false));
         assert_eq!(h("put(&mut s, s.f(g(1)));").unwrap().1, false);
+        // A `&mut` argument in the hoisted call or a shared receiver root could
+        // mutate a value read earlier, so it requires `--all`.
+        assert_eq!(h("put(&mut s, x, s.bump(&mut x));").unwrap(), ("let arg = s.bump(&mut x);\nput(&mut s, x, arg);".to_string(), false));
+        assert_eq!(h("x.put(&mut s, s.bump(&mut x));").unwrap().1, false);
+        assert_eq!(h("s.put(&mut s, s.bump());").unwrap().1, false);
+        assert_eq!(h("put(&mut s, s.read(&mutx));").unwrap().1, true);
     }
 
     #[test]

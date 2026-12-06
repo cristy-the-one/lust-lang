@@ -1552,8 +1552,11 @@ impl<'b, 'p> Ck<'b, 'p> {
     fn has_regions(&self, t: Ty) -> bool {
         let tys = &self.body.tys;
         match tys.kind(t) {
-            TyKind::Error | TyKind::Ref(..) => true,
-            TyKind::Adt(_, a) => tys.is_chars_ty(t) || tys.args(a).iter().any(|g| g.as_ty().is_some_and(|e| self.has_regions(e))),
+            TyKind::Error | TyKind::Ref(..) | TyKind::Dyn(..) | TyKind::Opaque(..) | TyKind::Param(..) | TyKind::Projection(..) => true,
+            TyKind::Adt(_, a) => {
+                regions::adt_region_count(&self.p.gx.adt_lifetimes, tys, t) > 0
+                    || tys.args(a).iter().any(|g| g.as_ty().is_some_and(|e| self.has_regions(e)))
+            }
             TyKind::Tuple(ts) => tys.tys_of(ts).iter().any(|&e| self.has_regions(e)),
             TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::RawPtr(_, e) => self.has_regions(e),
             TyKind::Closure(_, a) => closure_fields(tys, a).iter().any(|&e| self.has_regions(e)),

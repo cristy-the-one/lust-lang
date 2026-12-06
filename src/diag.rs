@@ -114,11 +114,16 @@ pub struct Diag {
     pub fix: String,
     pub labels: Vec<Label>,
     pub edits: Vec<Edit>,
+    /// Set by borrowck on a call-argument conflict (L0303/L0304) whose
+    /// conflicting argument yields a value that may still borrow the
+    /// place: hoisting that argument into a `let` would not end the
+    /// conflict, so `rewrite::attach` offers no edit. Not printed.
+    pub no_hoist: bool,
 }
 
 impl Diag {
     pub fn new(code: &'static str, span: Span, message: impl Into<String>, fix: impl Into<String>) -> Diag {
-        Diag { code, severity: "error", message: message.into(), span, fix: fix.into(), labels: Vec::new(), edits: Vec::new() }
+        Diag { code, severity: "error", message: message.into(), span, fix: fix.into(), labels: Vec::new(), edits: Vec::new(), no_hoist: false }
     }
     /// Adds a labeled secondary span.
     pub fn with_label(mut self, span: Span, text: impl Into<String>) -> Diag {

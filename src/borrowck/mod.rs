@@ -343,6 +343,9 @@ struct Ck<'b, 'p> {
     /// Reused operand list of the statement being checked, so a statement
     /// visit does not allocate.
     ops_buf: Vec<&'b Operand>,
+    /// Destination local of the borrow statement being checked (set only
+    /// around its `access`), for `Diag::no_hoist` on a conflict.
+    borrow_dest: Option<Local>,
     /// The two-phase receiver and argument loans of the call being
     /// checked, while its arguments are: until the call activates them,
     /// they are shared borrows.
@@ -484,6 +487,7 @@ impl<'b, 'p> Ck<'b, 'p> {
             mpaths: Vec::new(),
             mpath_at: Vec::new(),
             ops_buf: Vec::new(),
+            borrow_dest: None,
             reserved: Vec::new(),
             promoted: crate::ir::byte_blob_locals(body).iter().map(|b| b.is_some()).collect(),
         }
@@ -1709,7 +1713,9 @@ impl<'b, 'p> Ck<'b, 'p> {
                         Rvalue::Subslice { lo, hi, inclusive, .. } => self.subslice_range(dest, lo, hi, *inclusive),
                         _ => None,
                     };
+                    self.borrow_dest = dest.proj.is_empty().then_some(dest.local);
                     self.access(place, kind, span, &live, p_range);
+                    self.borrow_dest = None;
                 } else if let Rvalue::Discriminant(place) | Rvalue::LenOf(place) = rv {
                     self.check_init(place, span, st);
                     let live = self.live_for(q, Some(ops.len()), &carriers);
@@ -2506,9 +2512,62 @@ impl<'b, 'p> Ck<'b, 'p> {
                 }
             };
             let labels = Self::loan_labels(loan);
+            let holder = loan.holder;
+            let n = self.errs.len();
             self.err_labeled(code, span, msg, fix, labels);
+            if matches!(code, "L0303" | "L0304") && self.errs.len() > n && self.no_hoist(holder) {
+                self.errs[n].no_hoist = true;
+            }
             return;
         }
+    }
+
+    /// For a call-argument conflict: true when hoisting the conflicting
+    /// borrow's value into a `let` would not end the conflict, because the
+    /// call it feeds returns something that may still hold the borrow, or
+    /// because the borrow is itself the argument (or cannot be followed).
+    fn no_hoist(&self, loan_holder: Option<Local>) -> bool {
+        let Some(dest) = self.borrow_dest else { return false };
+        // The locals a borrow's value flows into through copies and reborrows.
+        let follow = |start: Local| {
+            let mut set = vec![start];
+            let mut at = 0;
+            while at < set.len() {
+                let from = set[at];
+                at += 1;
+                for b in &self.body.blocks {
+                    for s in &b.stmts {
+                        if let StmtKind::Assign(d, Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) | Rvalue::Ref(_, p)) = &s.kind
+                            && p.local == from
+                            && d.proj.is_empty()
+                            && !set.contains(&d.local)
+                        {
+                            set.push(d.local);
+                        }
+                    }
+                }
+            }
+            set
+        };
+        let set = follow(dest);
+        let held = loan_holder.map(follow).unwrap_or_default();
+        let takes = |args: &[Operand], ls: &[Local]| args.iter().any(|o| matches!(o, Operand::Copy(p) | Operand::Move(p) if ls.contains(&p.local)));
+        for b in &self.body.blocks {
+            if let Terminator::Call { args, dest: cd, .. } = &b.term
+                && takes(args, &set)
+            {
+                return takes(args, &held) || self.has_regions(self.value_ty(cd));
+            }
+        }
+        // A borrow nothing reads (the shadow `&s` taken before a `&mut`
+        // receiver) stands for the call that ends its block.
+        if set.len() == 1
+            && let Some(b) = self.body.blocks.iter().find(|b| b.stmts.iter().any(|s| matches!(&s.kind, StmtKind::Assign(d, _) if d.local == dest && d.proj.is_empty())))
+            && let Terminator::Call { args, dest: cd, .. } = &b.term
+        {
+            return takes(args, &held) || self.has_regions(self.value_ty(cd));
+        }
+        true
     }
 
     /// At a return, every local's storage ends: a loan of a local (not

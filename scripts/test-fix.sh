@@ -7,7 +7,8 @@
 #   rustc and under lust (rule zero). Plain `lust fix` applies only the `auto`
 #   edits, and `--dry-run` writes nothing. Rewrites: a long assert! (L0809),
 #   write! into a user writer (L0641), a lifetime argument on a fn (L0731),
-#   #![no_implicit_prelude] (L0522), a closure in a const or static (L0630).
+#   #![no_implicit_prelude] (L0522), a closure in a const or static (L0630),
+#   a call argument that borrows an earlier `&mut` argument (L0303/L0304).
 #   `fix --sandbox` re-checks under the sandbox rules, so a fixed file that
 #   reaches a refused service still fails with L0532.
 # Usage: scripts/test-fix.sh
@@ -298,6 +299,112 @@ printf 'fn main() {\r\n    let parts: Vec<&str> = "a/./b".split(\x27/\x27).filte
 (cd "$d" && "$lust" fix crlf.rs --sandbox) >/dev/null 2>&1; is "deref crlf: plain fix --sandbox exits 0" $? 0
 case "$(cat "$d/crlf.rs")" in *'*c != "."'*) ok "deref crlf: inserted * at right byte offset";; *) bad "deref crlf: inserted * at right byte offset" "$(cat "$d/crlf.rs")";; esac
 same "deref crlf: fixed program matches rustc" "$d/crlf.rs"
+
+# ------------------------- a call argument that borrows the `&mut` place (L0303/L0304)
+# `put(&mut s, s.len())` is E0502 under rustc too; the fix hoists the later
+# argument into a `let` before the statement.
+d=$work/hoist; mkdir -p "$d"
+cat >"$d/pre.rs" <<'RS'
+struct S { v: Vec<u32> }
+struct View<'a>(&'a u32);
+impl S {
+    fn len(&self) -> usize { self.v.len() }
+    fn bump(&mut self) -> usize { self.v.push(7); self.v.len() }
+    fn bump_x(&mut self, x: &mut usize) -> usize { *x += 1; self.v.push(*x as u32); *x }
+    fn first(&self) -> &u32 { &self.v[0] }
+    fn view(&self) -> View<'_> { View(&self.v[0]) }
+}
+fn put(s: &mut S, n: usize) { s.v.push(n as u32); }
+fn put2(s: &mut S, a: usize, b: usize) { s.v.push((a * 10 + b) as u32); }
+fn putr(s: &mut S, r: &u32) { let _ = (s.v.len(), r); }
+fn putv(s: &mut S, v: View<'_>) { let _ = (s.v.len(), v.0); }
+fn side() -> usize { println!("side"); 1 }
+RS
+{ cat "$d/pre.rs"; cat <<'RS'; } >"$d/a.rs"
+fn main() {
+    let mut s = S { v: vec![1] };
+    put(&mut s, s.len());
+    let arg = 5;
+    put(&mut s, s.bump());
+    put2(&mut s, s.len(), s.len());
+    println!("{:?} {arg}", s.v);
+}
+RS
+out=$( (cd "$d" && "$lust" check a.rs --json) 2>/dev/null )
+case "$out" in *'"code":"L0303"'*'"replacement":"let arg2 = s.len();\n    ","auto":true}'*) ok "hoist: the L0303 diagnostic carries an auto edit";; *) bad "hoist: the L0303 diagnostic carries an auto edit" "$out";; esac
+case "$out" in *'"code":"L0304"'*'"edits":[{'*) ok "hoist: the L0304 diagnostic carries the edit";; *) bad "hoist: the L0304 diagnostic carries the edit" "$out";; esac
+(cd "$d" && "$lust" fix a.rs) >/dev/null 2>&1; is "hoist: plain fix converges, two conflicting arguments too, exit 0" $? 0
+case "$(cat "$d/a.rs")" in *'    let arg2 = s.len();
+    put(&mut s, arg2);'*) ok "hoist: the fixed text keeps the indent and skips a used name";; *) bad "hoist: the fixed text" "$(cat "$d/a.rs")";; esac
+same "hoist: fixed program matches rustc" "$d/a.rs"
+
+# An earlier argument with a side effect: the hoist moves evaluation order, so --all only.
+{ cat "$d/pre.rs"; cat <<'RS'; } >"$d/b.rs"
+fn main() {
+    let mut s = S { v: vec![1] };
+    put2(&mut s, side(), s.len());
+    println!("{:?}", s.v);
+}
+RS
+b_before=$(cat "$d/b.rs")
+(cd "$d" && "$lust" fix b.rs) >/dev/null 2>&1; is "hoist: plain fix leaves a reordering hoist, exit 1" $? 1
+is "hoist: plain fix writes nothing" "$(cat "$d/b.rs")" "$b_before"
+(cd "$d" && "$lust" fix b.rs --all) >/dev/null 2>&1; is "hoist: fix --all applies it, exit 0" $? 0
+same "hoist: --all fixed program matches rustc" "$d/b.rs"
+
+# A hoisted call that mutates an earlier-read argument: requires --all.
+{ cat "$d/pre.rs"; cat <<'RS'; } >"$d/m.rs"
+fn main() {
+    let mut s = S { v: vec![1] };
+    let mut x = 2;
+    put2(&mut s, x, s.bump_x(&mut x));
+    println!("{:?} {x}", s.v);
+}
+RS
+m_before=$(cat "$d/m.rs")
+(cd "$d" && "$lust" fix m.rs) >/dev/null 2>&1; is "hoist: plain fix leaves a &mut-arg hoist, exit 1" $? 1
+is "hoist: plain fix writes nothing for &mut-arg" "$(cat "$d/m.rs")" "$m_before"
+(cd "$d" && "$lust" fix m.rs --all) >/dev/null 2>&1; is "hoist: fix --all applies &mut-arg hoist, exit 0" $? 0
+same "hoist: --all &mut-arg fixed program matches rustc" "$d/m.rs"
+
+# The hoisted value still borrows `s`: hoisting cannot help, so no edit.
+{ cat "$d/pre.rs"; cat <<'RS'; } >"$d/c.rs"
+fn main() {
+    let mut s = S { v: vec![1] };
+    putr(&mut s, s.first());
+}
+RS
+c_before=$(cat "$d/c.rs")
+out=$( (cd "$d" && "$lust" check c.rs --json) 2>/dev/null )
+case "$out" in *'"code":"L0303"'*'"edits":[]'*) ok "hoist: an escaping borrow gets no edit";; *) bad "hoist: an escaping borrow gets no edit" "$out";; esac
+(cd "$d" && "$lust" fix c.rs --all) >/dev/null 2>&1; is "hoist: fix --all on an escaping borrow, exit 1" $? 1
+is "hoist: escaping borrow, nothing written" "$(cat "$d/c.rs")" "$c_before"
+
+# A struct holding a borrow of `s` (`View<'_>`) also gets no edit.
+{ cat "$d/pre.rs"; cat <<'RS'; } >"$d/v.rs"
+fn main() {
+    let mut s = S { v: vec![1] };
+    putv(&mut s, s.view());
+}
+RS
+v_before=$(cat "$d/v.rs")
+out=$( (cd "$d" && "$lust" check v.rs --json) 2>/dev/null )
+case "$out" in *'"code":"L0303"'*'"edits":[]'*) ok "hoist: an escaping borrowed struct gets no edit";; *) bad "hoist: an escaping borrowed struct gets no edit" "$out";; esac
+(cd "$d" && "$lust" fix v.rs) >/dev/null 2>&1; is "hoist: plain fix on a borrowed struct, exit 1" $? 1
+is "hoist: borrowed struct, nothing written" "$(cat "$d/v.rs")" "$v_before"
+
+# A short-circuit right side: hoisting would run it unconditionally.
+{ cat "$d/pre.rs"; cat <<'RS'; } >"$d/d.rs"
+fn ok(s: &mut S, n: usize) -> bool { s.v.push(n as u32); true }
+fn main() {
+    let mut s = S { v: vec![1] };
+    let c = s.v.is_empty();
+    if c && ok(&mut s, s.len()) { println!("x"); }
+}
+RS
+d_before=$(cat "$d/d.rs")
+(cd "$d" && "$lust" fix d.rs --all) >/dev/null 2>&1; is "hoist: a short-circuit operand gets no edit, exit 1" $? 1
+is "hoist: short-circuit, nothing written" "$(cat "$d/d.rs")" "$d_before"
 
 # ------------------------------------------------------- nothing to offer
 d=$work/none; mkdir -p "$d"

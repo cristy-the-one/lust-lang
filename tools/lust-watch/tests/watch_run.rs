@@ -183,7 +183,12 @@ fn usage_rejects_run_and_test() {
 fn rapid_edits_coalesce_to_one_check() {
     let dir = scratch("rapid");
     std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
-    let env = stub_env(&dir, 0, 120);
+    // The saves are 15ms apart, about 120ms in all. The debounce is several
+    // times that: a busy runner can stall this thread past a debounce as
+    // short as the burst, which splits it into two follow-ups (seen on a
+    // macOS arm64 runner). The wait after the follow-up outlasts a debounce
+    // and a stub check, so a split burst still shows as a third status.
+    let env = stub_env(&dir, 0, 500);
     let mut session = Session::spawn(&dir, &["check", "main.rs", "--sandbox"], &env);
     assert!(session.wait_until("watch-status:", 1, Duration::from_secs(5)), "{}", session.output());
     std::thread::sleep(Duration::from_millis(50));
@@ -192,7 +197,7 @@ fn rapid_edits_coalesce_to_one_check() {
         std::thread::sleep(Duration::from_millis(15));
     }
     assert!(session.wait_until("watch-status:", 2, Duration::from_secs(5)), "{}", session.output());
-    std::thread::sleep(Duration::from_millis(400));
+    std::thread::sleep(Duration::from_millis(1_000));
     assert_eq!(session.line_count("watch-status:"), 2, "one follow-up after the burst\n{}", session.output());
     assert_eq!(stub_starts(&dir), 2, "{}", std::fs::read_to_string(dir.join("stub.log")).unwrap_or_default());
     let log = std::fs::read_to_string(dir.join("stub.log")).unwrap();

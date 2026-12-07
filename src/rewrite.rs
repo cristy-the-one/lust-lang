@@ -31,7 +31,8 @@ pub const WRITE_USER: &str = "`write!` into a user-defined `std::io::Write` type
 /// Adds the rewrite edit to each diagnostic that has one. `root_src` is the
 /// text of the map's first file; other files' texts are in the map.
 pub fn attach(diags: &mut [Diag], map: &SourceMap, root_src: &str) {
-    for d in diags.iter_mut() {
+    let mut hoists = hoists_of(diags, map, root_src);
+    for (idx, d) in diags.iter_mut().enumerate() {
         if !d.edits.is_empty() {
             continue;
         }
@@ -45,6 +46,7 @@ pub fn attach(diags: &mut [Diag], map: &SourceMap, root_src: &str) {
             ("L0731", LIFETIME_ARG) if written => site(map, root_src, d.span).and_then(|(text, lo)| drop_lifetime_arg(text, lo, hi)).map(|e| vec![e]),
             ("L0522", NO_PRELUDE) if written => site(map, root_src, d.span).and_then(|(text, lo)| drop_attr(text, lo, hi)).map(|e| vec![e]),
             ("L0630", CLOSURE_CONST) if written => site(map, root_src, d.span).and_then(|(text, lo)| closure_to_fn(text, lo, hi)),
+            ("L0303" | "L0304", _) => hoists[idx].take().map(|(_, h)| h.edits),
             _ => None,
         };
         d.edits.extend(edits.into_iter().flatten());
@@ -390,6 +392,354 @@ fn scan(text: &str, from: usize, stop: Option<u8>) -> Option<(usize, Vec<usize>)
     None
 }
 
+/// A call argument hoisted into a `let`: the offset of the call's `(`, the
+/// index of the hoisted argument, and the edits.
+struct Hoist {
+    paren: usize,
+    k: usize,
+    edits: Vec<Edit>,
+}
+
+/// The hoist of each L0303/L0304 diagnostic that has one, with its file.
+/// One call gets one hoist per pass: a second conflicting argument (`put2(&mut
+/// s, s.len(), s.len())`) would insert at the same offset, so only the
+/// diagnostic with the lowest argument index keeps its edits, and `lust fix`
+/// hoists the next one in its next round (which names it `arg2`). The L0303
+/// and the L0304 that borrowck reports on one site (`s.bump()`) hoist the same
+/// argument, so both keep the same edits; fix.rs applies identical edits once.
+fn hoists_of(diags: &[Diag], map: &SourceMap, root_src: &str) -> Vec<Option<(u32, Hoist)>> {
+    let mut out: Vec<Option<(u32, Hoist)>> = diags.iter().map(|d| if d.edits.is_empty() && !d.no_hoist && matches!(d.code, "L0303" | "L0304") { hoist_call_arg(d, map, root_src) } else { None }).collect();
+    let keys: Vec<Option<(u32, usize, usize)>> = out.iter().map(|h| h.as_ref().map(|(f, h)| (*f, h.paren, h.k))).collect();
+    for (i, key) in keys.iter().enumerate() {
+        if let Some((f, paren, k)) = *key
+            && keys.iter().flatten().any(|&(f2, p2, k2)| f2 == f && p2 == paren && k2 < k)
+        {
+            out[i] = None;
+        }
+    }
+    out
+}
+
+/// The text and byte range of a span that is written in a file as it stands
+/// (not from a macro's expansion), with the file's id.
+fn written<'a>(map: &'a SourceMap, root_src: &'a str, span: Span) -> Option<(&'a str, usize, usize, u32)> {
+    if span.ctxt != CtxtId::ROOT {
+        return None;
+    }
+    let at = map.call_site(span);
+    if at.ctxt != CtxtId::ROOT {
+        return None;
+    }
+    let text = map.text(at.file).or((at.file == FileId(0)).then_some(root_src))?;
+    let (lo, hi) = (span.lo as usize, span.hi as usize);
+    (lo <= hi && hi <= text.len() && text.is_char_boundary(lo) && text.is_char_boundary(hi)).then_some((text, lo, hi, at.file.0))
+}
+
+/// `put(&mut s, s.len())` is rejected for the conflict between the `&mut s`
+/// and the later `s.len()`. Evaluating that argument first, in a `let`, ends
+/// the conflict and is plain Rust. The diagnostic's span is the conflict
+/// (just `len`) and its one label is the loan (`&mut s`).
+fn hoist_call_arg(d: &Diag, map: &SourceMap, root_src: &str) -> Option<(u32, Hoist)> {
+    let label = d.labels.iter().find(|l| l.text == "mutably borrowed here")?;
+    let (text, clo, chi, file) = written(map, root_src, d.span)?;
+    let (ltext, llo, lhi, lfile) = written(map, root_src, label.span)?;
+    if lfile != file || !std::ptr::eq(text, ltext) {
+        return None;
+    }
+    hoist(text, (llo, lhi), (clo, chi)).map(|h| (file, h))
+}
+
+/// The split of a call's argument list.
+struct ArgList {
+    /// The closing `)`.
+    close: usize,
+    /// Each argument's range, trimmed (an empty one at the end, after a
+    /// trailing comma, is left out).
+    args: Vec<(usize, usize)>,
+    /// The comments inside.
+    comments: Vec<(usize, usize)>,
+    /// A `<` or `|` outside literals: generics or a closure, where a comma
+    /// is not an argument separator, so the split cannot be trusted.
+    unsure: bool,
+}
+
+/// The argument list whose `(` is at `open`: where it closes and where its
+/// arguments are. Aware of nested groups, strings, raw strings, char
+/// literals (a lifetime is not one) and comments.
+fn arg_list(text: &str, open: usize) -> Option<ArgList> {
+    let s = text.as_bytes();
+    if s.get(open) != Some(&b'(') {
+        return None;
+    }
+    let (mut depth, mut from, mut i) = (0usize, open + 1, open + 1);
+    let (mut args, mut comments, mut unsure) = (Vec::new(), Vec::new(), false);
+    let push = |args: &mut Vec<(usize, usize)>, lo: usize, hi: usize| {
+        let part = &text[lo..hi];
+        let t = part.trim_start();
+        let lo = lo + (part.len() - t.len());
+        let t = t.trim_end();
+        if !t.is_empty() {
+            args.push((lo, lo + t.len()));
+        }
+    };
+    while i < s.len() {
+        let b = s[i];
+        match b {
+            b'"' => i = str_end(s, i)?,
+            b'/' if s.get(i + 1) == Some(&b'/') => {
+                let end = text[i..].find('\n').map_or(s.len(), |n| i + n);
+                comments.push((i, end));
+                i = end;
+                continue;
+            }
+            b'/' if s.get(i + 1) == Some(&b'*') => {
+                let (mut j, mut nest) = (i + 2, 1);
+                while nest > 0 {
+                    match text.get(j..j + 2)? {
+                        "/*" => nest += 1,
+                        "*/" => nest -= 1,
+                        _ => {
+                            j += 1;
+                            continue;
+                        }
+                    }
+                    j += 2;
+                }
+                comments.push((i, j));
+                i = j;
+                continue;
+            }
+            b'\'' => {
+                if s.get(i + 1) == Some(&b'\\') {
+                    let mut j = i + 2;
+                    while j < s.len() && s[j] != b'\'' {
+                        j += 1;
+                    }
+                    i = j;
+                } else if let Some(c) = text[i + 1..].chars().next()
+                    && s.get(i + 1 + c.len_utf8()) == Some(&b'\'')
+                {
+                    i += 1 + c.len_utf8();
+                }
+            }
+            _ if ident_byte(b) => {
+                // A whole word at once, so an `r` inside one never looks
+                // like a raw string's.
+                let start = i;
+                while i < s.len() && ident_byte(s[i]) {
+                    i += 1;
+                }
+                let mut j = i;
+                while s.get(j) == Some(&b'#') {
+                    j += 1;
+                }
+                if matches!(&text[start..i], "r" | "br" | "cr") && s.get(j) == Some(&b'"') {
+                    let close: String = std::iter::once('"').chain(std::iter::repeat_n('#', j - i)).collect();
+                    i = j + 1 + text[j + 1..].find(&close)? + close.len();
+                }
+                continue;
+            }
+            b'<' | b'|' => unsure = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    if b != b')' {
+                        return None;
+                    }
+                    push(&mut args, from, i);
+                    return Some(ArgList { close: i, args, comments, unsure });
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                push(&mut args, from, i);
+                from = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `a`, `a.b.c` (with `sep` ".") or `a::b` (with `sep` "::"): identifier
+/// segments only, so no call, index, turbofish or operator.
+fn plain_path(s: &str, sep: &str) -> bool {
+    !s.is_empty() && s.split(sep).all(|seg| !seg.is_empty() && seg.bytes().all(ident_byte) && !seg.as_bytes()[0].is_ascii_digit())
+}
+
+fn is_place(s: &str) -> bool {
+    plain_path(s, ".")
+}
+
+/// An argument whose evaluation has no effect and reads nothing a later
+/// argument could change: a borrow of a place, a literal, a path.
+/// `allow_mut` permits `&mut place` (safe as an earlier argument of the
+/// outer call, which only takes the borrow; not as an argument of the
+/// hoisted call, which could mutate a place an earlier argument read).
+fn inert(a: &str, allow_mut: bool) -> bool {
+    if let Some(r) = a.strip_prefix("&mut").filter(|r| r.starts_with(char::is_whitespace)) {
+        return allow_mut && is_place(r.trim_start());
+    }
+    if let Some(r) = a.strip_prefix('&') {
+        return is_place(r.trim_start()) && r.trim_start() != "mut";
+    }
+    let b = a.as_bytes();
+    let number = b.first().is_some_and(u8::is_ascii_digit) && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.');
+    let string = b.first() == Some(&b'"') && str_end(b, 0) == Some(b.len() - 1);
+    number || string || plain_path(a, "::")
+}
+
+/// A place, or `place.method(inert args)`: one method call, so the argument's
+/// temporaries and effects are those of that call alone, and none of its
+/// arguments is a `&mut` borrow that could mutate an earlier-read place.
+fn simple_arg(text: &str, (lo, hi): (usize, usize)) -> bool {
+    let a = &text[lo..hi];
+    if is_place(a) {
+        return true;
+    }
+    let Some(p) = a.find('(') else { return false };
+    let head = &a[..p];
+    if !head.contains('.') || !is_place(head) {
+        return false;
+    }
+    arg_list(text, lo + p).is_some_and(|l| l.close + 1 == hi && !l.unsure && l.comments.is_empty() && l.args.iter().all(|&(x, y)| inert(&text[x..y], false)))
+}
+
+/// Whether `name` is in `text` as a whole identifier.
+fn has_word(text: &str, name: &str) -> bool {
+    let s = text.as_bytes();
+    text.match_indices(name).any(|(i, _)| (i == 0 || !ident_byte(s[i - 1])) && !s.get(i + name.len()).copied().is_some_and(ident_byte))
+}
+
+const NOT_A_CALLEE: &[&str] = &["if", "while", "match", "return", "for", "in", "let", "else", "fn", "loop", "unsafe", "move", "as", "mut", "ref", "break", "continue"];
+
+/// The hoist for the call argument that holds the conflict at `conflict`,
+/// when `loan` is an earlier `&mut` argument of the same call:
+///
+///     put(&mut s, s.len());
+///     let arg = s.len();
+///     put(&mut s, arg);
+///
+/// Only a call that is a whole statement, the initializer of a `let`, the
+/// value of a plain assignment or a `return` qualifies: inside `a && put(..)`,
+/// a loop condition or another call's arguments, a `let` before the
+/// statement would run at another time or in another count. The edit is
+/// `auto` only where nothing a program can see moves: the arguments before
+/// the hoisted one are inert, and the hoisted one is a place or one method
+/// call on one with inert arguments. Else it moves a side effect or a
+/// temporary's drop and `lust fix --all` applies it.
+fn hoist(text: &str, loan: (usize, usize), conflict: (usize, usize)) -> Option<Hoist> {
+    let s = text.as_bytes();
+    if loan.1 > conflict.0 || !text[loan.0..loan.1].starts_with("&mut") {
+        return None;
+    }
+    // The call: the nearest `(` before the loan whose argument list holds
+    // the loan as an argument of its own and the conflict in a later one.
+    let mut tried = 0;
+    let (paren, list, i, k) = 'found: {
+        for p in (0..loan.0).rev().filter(|&p| s[p] == b'(') {
+            tried += 1;
+            if tried > 16 {
+                return None;
+            }
+            // A call has a name before its `(`.
+            let before = text[..p].trim_end();
+            if !before.as_bytes().last().copied().is_some_and(ident_byte) {
+                continue;
+            }
+            let Some(list) = arg_list(text, p) else { continue };
+            let Some(i) = list.args.iter().position(|&(lo, _)| lo == loan.0) else { continue };
+            if list.args[i].1 < loan.1 {
+                continue;
+            }
+            let Some(k) = list.args.iter().position(|&(lo, hi)| lo <= conflict.0 && conflict.1 <= hi) else { continue };
+            if k > i {
+                break 'found (p, list, i, k);
+            }
+        }
+        return None;
+    };
+    let _ = i;
+    let (alo, ahi) = list.args[k];
+    // A comment in the moved argument would stay behind; the split is not
+    // sure where a closure or generics hide a comma.
+    if list.unsure || list.comments.iter().any(|&(c, e)| c < ahi && alo < e) {
+        return None;
+    }
+    // The callee: a path or a method path, directly before the `(`.
+    let name_end = text[..paren].trim_end().len();
+    let name_start = text[..name_end].bytes().rposition(|b| !(ident_byte(b) || b == b'.' || b == b':')).map_or(0, |x| x + 1);
+    let callee = &text[name_start..name_end];
+    let first = callee.split(['.', ':']).next().unwrap_or("");
+    if !(plain_path(callee, ".") || plain_path(callee, "::")) || NOT_A_CALLEE.contains(&first) {
+        return None;
+    }
+    // The statement: after the last `;`, `{` or `}`, past the comment lines
+    // that sit before it.
+    let term = text[..name_start].bytes().rposition(|b| matches!(b, b';' | b'{' | b'}'));
+    let mut at = term.map_or(0, |x| x + 1);
+    loop {
+        while s.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        if text[at..name_start].starts_with("//") {
+            at += text[at..].find('\n')?;
+        } else {
+            break;
+        }
+    }
+    let ins = at.min(name_start);
+    let prefix = text[ins..name_start].trim_end();
+    // Only the forms whose call runs exactly when the statement does.
+    let auto_prefix = match prefix {
+        "" | "return" => true,
+        _ => {
+            let body = prefix.strip_suffix('=')?.trim_end();
+            if body.ends_with(['=', '!', '<', '>', '+', '-', '*', '/', '%', '&', '|', '^']) || body.contains(['"', '/', ';', '{', '}']) {
+                return None;
+            }
+            match body.strip_prefix("let").filter(|r| r.starts_with(char::is_whitespace)) {
+                Some(r) => {
+                    let r = r.trim_start();
+                    let r = r.strip_prefix("mut").filter(|r| r.starts_with(char::is_whitespace)).map_or(r, str::trim_start);
+                    let (id, ty) = r.split_at(r.bytes().take_while(|&b| ident_byte(b)).count());
+                    if !plain_path(id, ".") || id.contains('.') || !(ty.is_empty() || ty.trim_start().starts_with(':') && !ty.contains('=')) {
+                        return None;
+                    }
+                    true
+                }
+                None => {
+                    if !is_place(body) {
+                        return None;
+                    }
+                    false
+                }
+            }
+        }
+    };
+    let callee_shares_root = callee.contains('.') && {
+        let cr = callee.split('.').next().unwrap_or("");
+        let ar = text[alo..ahi].split(['.', '(']).next().unwrap_or("");
+        !cr.is_empty() && cr == ar
+    };
+    let auto = auto_prefix && !callee_shares_root && list.args[..k].iter().all(|&(x, y)| inert(&text[x..y], true)) && simple_arg(text, (alo, ahi));
+    // A fresh name: no `arg` anywhere in the file, so it shadows nothing a
+    // later line uses.
+    let name = std::iter::once("arg".to_string()).chain((2..100).map(|n| format!("arg{n}"))).find(|n| !has_word(text, n))?;
+    let line = text[..ins].rfind('\n').map_or(0, |x| x + 1);
+    let lead = &text[line..ins];
+    let sep = if lead.bytes().all(|b| b == b' ' || b == b'\t') { format!("\n{lead}") } else { " ".to_string() };
+    Some(Hoist {
+        paren,
+        k,
+        edits: vec![
+            Edit { start: ins as u32, end: ins as u32, replacement: format!("let {name} = {};{sep}", &text[alo..ahi]), auto },
+            Edit { start: alo as u32, end: ahi as u32, replacement: name, auto },
+        ],
+    })
+}
+
 /// `assert!(cond)` gets its condition as the message: `assert!(cond,
 /// "assertion failed: cond")`. The message is the condition's source text on
 /// one line, where rustc prints its own layout of a long condition.
@@ -588,5 +938,82 @@ fn c_fn() -> u8 { 1 }
         // A format that is not a plain literal cannot take the newline.
         assert!(write_all("writeln!(out, concat!(\"a\", \"b\"))", 0).is_none());
         assert!(write_all("write!(out)", 0).is_none());
+    }
+
+    fn hoisted(t: &str, loan: &str) -> Option<(String, bool)> {
+        let lo = t.find(loan).unwrap();
+        // The conflict is the name after the last `s.`.
+        let c = t.rfind("s.").unwrap() + 2;
+        let h = hoist(t, (lo, lo + loan.len()), (c, c + 1))?;
+        let mut out = t.to_string();
+        for e in h.edits.iter().rev() {
+            out = apply(&out, e);
+        }
+        assert_eq!(h.edits[0].auto, h.edits[1].auto);
+        Some((out, h.edits[0].auto))
+    }
+
+    #[test]
+    fn a_conflicting_argument_is_hoisted() {
+        let h = |t: &str| hoisted(t, "&mut s");
+        assert_eq!(h("    put(&mut s, s.len());"), Some(("    let arg = s.len();\n    put(&mut s, arg);".into(), true)));
+        assert_eq!(h("put(&mut s, x, s.apply(y));"), Some(("let arg = s.apply(y);\nput(&mut s, x, arg);".into(), true)));
+        assert_eq!(h("put(&mut s, side(), s.apply(y));").unwrap().1, false);
+        assert_eq!(h("    let r = put(&mut s, s.len());"), Some(("    let arg = s.len();\n    let r = put(&mut s, arg);".into(), true)));
+        assert_eq!(h("    let mut r: u8 = put(&mut s, s.len());").unwrap().1, true);
+        assert_eq!(h("    a.b = put(&mut s, s.len());"), Some(("    let arg = s.len();\n    a.b = put(&mut s, arg);".into(), false)));
+        assert_eq!(h("    return put(&mut s, s.len());"), Some(("    let arg = s.len();\n    return put(&mut s, arg);".into(), true)));
+        assert_eq!(h("    x.put(&mut s, s.len());").unwrap().0, "    let arg = s.len();\n    x.put(&mut s, arg);");
+        assert_eq!(h("    S::put(&mut s, s.len());").unwrap().0, "    let arg = s.len();\n    S::put(&mut s, arg);");
+        // A comment line before the statement stays above the new line.
+        assert_eq!(h("    a();\n    // note\n    put(&mut s, s.len());").unwrap().0, "    a();\n    // note\n    let arg = s.len();\n    put(&mut s, arg);");
+        // A statement that shares its line.
+        assert_eq!(h("fn f() { put(&mut s, s.len()) }").unwrap().0, "fn f() { let arg = s.len(); put(&mut s, arg) }");
+        // The name is free in the whole file.
+        assert_eq!(h("put(&mut s, s.len());\nuse_it(arg);").unwrap().0, "let arg2 = s.len();\nput(&mut s, arg2);\nuse_it(arg);");
+        // A multi-line call, and a string with a comma and a paren in it.
+        assert_eq!(
+            h("    put(\n        &mut s,\n        s.find(\"a,)\"),\n    );").unwrap(),
+            ("    let arg = s.find(\"a,)\");\n    put(\n        &mut s,\n        arg,\n    );".to_string(), true)
+        );
+        // Not the simple shapes: an edit, not an `auto` one.
+        assert_eq!(h("put(&mut s, s.get(&k).len());").unwrap(), ("let arg = s.get(&k).len();\nput(&mut s, arg);".to_string(), false));
+        assert_eq!(h("put(&mut s, s.f(g(1)));").unwrap().1, false);
+        // A `&mut` argument in the hoisted call or a shared receiver root could
+        // mutate a value read earlier, so it requires `--all`.
+        assert_eq!(h("put(&mut s, x, s.bump(&mut x));").unwrap(), ("let arg = s.bump(&mut x);\nput(&mut s, x, arg);".to_string(), false));
+        assert_eq!(h("x.put(&mut s, s.bump(&mut x));").unwrap().1, false);
+        assert_eq!(h("s.put(&mut s, s.bump());").unwrap().1, false);
+        assert_eq!(h("put(&mut s, s.read(&mutx));").unwrap().1, true);
+    }
+
+    #[test]
+    fn a_hoist_that_would_change_the_program_is_refused() {
+        let h = |t: &str| hoisted(t, "&mut s");
+        assert!(h("if c && put(&mut s, s.len()) {}").is_none());
+        assert!(h("while put(&mut s, s.len()) {}").is_none());
+        assert!(h("outer(f(), put(&mut s, s.len()));").is_none());
+        assert!(h("match v { x => put(&mut s, s.len()), }").is_none());
+        assert!(h("put(&mut s, s.f(/* c */ 1));").is_none());
+        assert!(h("put(&mut s, s.f(1 // c\n));").is_none());
+        assert!(h("let v = a || put(&mut s, s.len());").is_none());
+        assert!(h("x += put(&mut s, s.len());").is_none());
+        assert!(h("put(&mut s, f::<A, B>(s.len()));").is_none());
+        assert!(h("foo!(put(&mut s, s.len()));").is_none());
+        // The loan is not an argument, or comes after the conflict.
+        let t = "let r = &mut s; put(r, s.len());";
+        assert!(hoist(t, (8, 14), (t.find("len").unwrap(), t.find("len").unwrap() + 3)).is_none());
+        let t = "put(s.len(), &mut s);";
+        assert!(hoist(t, (13, 19), (6, 9)).is_none());
+    }
+
+    #[test]
+    fn one_hoist_per_call() {
+        let t = "put2(&mut s, s.len(), s.len());";
+        let at = |n: usize| t.match_indices("len").nth(n).unwrap().0;
+        let first = hoist(t, (5, 11), (at(0), at(0) + 3)).unwrap();
+        let second = hoist(t, (5, 11), (at(1), at(1) + 3)).unwrap();
+        assert_eq!((first.paren, first.k), (second.paren, 1));
+        assert_eq!(second.k, 2);
     }
 }

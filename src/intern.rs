@@ -399,6 +399,7 @@ known_syms!(
     clamp,
     sin,
     cos,
+    sin_cos,
     tan,
     asin,
     acos,

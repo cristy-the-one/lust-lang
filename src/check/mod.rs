@@ -259,6 +259,7 @@ pub enum Builtin {
     FloatClamp,
     FloatSin,
     FloatCos,
+    FloatSinCos,
     FloatTan,
     FloatAsin,
     FloatAcos,
@@ -1130,7 +1131,7 @@ pub enum Builtin {
 /// `float_method`, `char_method`, `str_method`, and the String
 /// and bool arms of `prim_assoc_sig`) can return must be here.
 /// The float methods `float_method` resolves, for the L0104 fix text.
-const FLOAT_METHODS: &str = "abs, signum, floor, ceil, round, trunc, fract, recip, sqrt, powi, powf, exp, exp2, exp_m1, ln, ln_1p, log, log2, log10, mul_add, min, max, clamp, copysign, hypot, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, to_radians, to_degrees, is_nan, is_finite, is_infinite, is_sign_positive, is_sign_negative, to_bits, from_bits";
+const FLOAT_METHODS: &str = "abs, signum, floor, ceil, round, trunc, fract, recip, sqrt, powi, powf, exp, exp2, exp_m1, ln, ln_1p, log, log2, log10, mul_add, min, max, clamp, copysign, hypot, sin, cos, sin_cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, to_radians, to_degrees, is_nan, is_finite, is_infinite, is_sign_positive, is_sign_negative, to_bits, from_bits";
 
 pub(crate) const PRIM_VALUE_BUILTINS: &[Builtin] = &[
     Builtin::Abs, Builtin::BitWidth, Builtin::BoolThenSome, Builtin::BorrowingSub, Builtin::CarryingAdd, Builtin::CarryingMul,
@@ -1142,7 +1143,7 @@ pub(crate) const PRIM_VALUE_BUILTINS: &[Builtin] = &[
     Builtin::CharToUppercase, Builtin::CheckedAbs, Builtin::CheckedAdd, Builtin::CheckedDiv, Builtin::CheckedIsqrt, Builtin::CheckedMul,
     Builtin::CheckedNeg, Builtin::CheckedNextMultipleOf, Builtin::CheckedPow, Builtin::CheckedRem, Builtin::CheckedShl, Builtin::CheckedShr,
     Builtin::CheckedSignedDiff, Builtin::CheckedSub, Builtin::ConvStrBytes, Builtin::CountOnes, Builtin::CountZeros, Builtin::DivCeil,
-    Builtin::DivEuclid, Builtin::FloatAbs, Builtin::FloatCeil, Builtin::FloatClamp, Builtin::FloatCopysign, Builtin::FloatSin, Builtin::FloatCos, Builtin::FloatTan, Builtin::FloatAsin, Builtin::FloatAcos, Builtin::FloatAtan, Builtin::FloatSinh, Builtin::FloatCosh, Builtin::FloatTanh, Builtin::FloatExp2, Builtin::FloatExpM1, Builtin::FloatLn1p, Builtin::FloatToRadians, Builtin::FloatToDegrees, Builtin::FloatAtan2, Builtin::FloatHypot, Builtin::FloatExp, Builtin::FloatFloor,
+    Builtin::DivEuclid, Builtin::FloatAbs, Builtin::FloatCeil, Builtin::FloatClamp, Builtin::FloatCopysign, Builtin::FloatSin, Builtin::FloatCos, Builtin::FloatSinCos, Builtin::FloatTan, Builtin::FloatAsin, Builtin::FloatAcos, Builtin::FloatAtan, Builtin::FloatSinh, Builtin::FloatCosh, Builtin::FloatTanh, Builtin::FloatExp2, Builtin::FloatExpM1, Builtin::FloatLn1p, Builtin::FloatToRadians, Builtin::FloatToDegrees, Builtin::FloatAtan2, Builtin::FloatHypot, Builtin::FloatExp, Builtin::FloatFloor,
     Builtin::FloatFract, Builtin::FloatIsFinite, Builtin::FloatIsInfinite, Builtin::FloatIsNan, Builtin::FloatIsSignNegative, Builtin::FloatIsSignPositive,
     Builtin::FloatLn, Builtin::FloatLog, Builtin::FloatLog10, Builtin::FloatLog2, Builtin::FloatMax, Builtin::FloatMin,
     Builtin::FloatMulAdd, Builtin::FloatPowf, Builtin::FloatPowi, Builtin::FloatRecip, Builtin::FloatRound, Builtin::FloatSignum,
@@ -10280,6 +10281,17 @@ impl<'p> Ctx<'p> {
                     TyKind::Ref(_, _, inner) => Some(inner),
                     _ => None,
                 });
+                // `&if c { a } else { b }` against `&str`, `&[T]` or `&dyn Tr`:
+                // the operand is a value, so it cannot have the unsized type.
+                // rustc takes that type as a hint only
+                // (`ExpectRvalueLikeUnsized`): the branches join on their own,
+                // and the borrow coerces.
+                if let Some(x) = inner_expected
+                    && matches!(self.p.ast.expr(*expr), Expr::If { .. } | Expr::Match { .. } | Expr::Block(_))
+                    && matches!(self.kind(self.resolve(x)), TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..))
+                {
+                    self.hinted.push(*expr);
+                }
                 let t = self.expr(*expr, inner_expected);
                 // `&|a| a` against `&fn(..)`: a closure right under `&`
                 // keeps its closure type (rustc E0308); only a coercion
@@ -18560,6 +18572,11 @@ impl<'p> Ctx<'p> {
         }
         if n == k.cos {
             return un(B::FloatCos);
+        }
+        if n == k.sin_cos {
+            let ts = self.tys.intern_tys(&[t, t]);
+            let tt = self.tys.intern(TyKind::Tuple(ts));
+            return Some((B::FloatSinCos, Autoref::None, vec![], tt));
         }
         if n == k.tan {
             return un(B::FloatTan);

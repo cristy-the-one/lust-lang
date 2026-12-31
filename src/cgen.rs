@@ -7686,6 +7686,7 @@ fn occt_extern(symbol: &str) -> &'static str {
             | B::FloatClamp
             | B::FloatSin
             | B::FloatCos
+            | B::FloatSinCos
             | B::FloatTan
             | B::FloatAsin
             | B::FloatAcos
@@ -10054,6 +10055,12 @@ fn occt_extern(symbol: &str) -> &'static str {
             B::FloatClamp => format!("lust_{w}_clamp({a}, {}, {})", vals[1], vals[2]),
             B::FloatSin => format!("sin{suf}({a})"),
             B::FloatCos => format!("cos{suf}({a})"),
+            B::FloatSinCos => {
+                let tt = ctype(&CTy::Tuple(vec![tys[0].clone(), tys[0].clone()]));
+                let t = self.tmp();
+                let _ = writeln!(self.out, "    {tt} {t}; {t}.f0 = sin{suf}({a}); {t}.f1 = cos{suf}({a});");
+                t
+            }
             B::FloatTan => format!("tan{suf}({a})"),
             B::FloatAsin => format!("asin{suf}({a})"),
             B::FloatAcos => format!("acos{suf}({a})"),

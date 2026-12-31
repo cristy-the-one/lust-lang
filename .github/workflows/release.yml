@@ -87,7 +87,9 @@ jobs:
         env:
           LUST_TCC_HOME: ${{ github.workspace }}/third_party/tcc
         run: |
-          export PATH="$(brew --prefix)/opt/coreutils/libexec/gnubin:$(brew --prefix)/bin:$PATH"
+          # rustup's 1.99 before a rustc that Homebrew may have in its bin.
+          export PATH="$(dirname "$(rustup which rustc)"):$(brew --prefix)/opt/coreutils/libexec/gnubin:$(brew --prefix)/bin:$PATH"
+          rustc --version
           "$(brew --prefix)/bin/bash" scripts/release.sh
           "$(brew --prefix)/bin/bash" scripts/release-smoke.sh dist/*.tar.gz
           cp dist/*.interface.json dist/macos-arm64.interface.json
@@ -123,7 +125,9 @@ jobs:
         env:
           LUST_TCC_HOME: ${{ github.workspace }}/third_party/tcc
         run: |
-          export PATH="$(brew --prefix)/opt/coreutils/libexec/gnubin:$(brew --prefix)/bin:$PATH"
+          # rustup's 1.99 before a rustc that Homebrew may have in its bin.
+          export PATH="$(dirname "$(rustup which rustc)"):$(brew --prefix)/opt/coreutils/libexec/gnubin:$(brew --prefix)/bin:$PATH"
+          rustc --version
           "$(brew --prefix)/bin/bash" scripts/release.sh
           "$(brew --prefix)/bin/bash" scripts/release-smoke.sh dist/*.tar.gz
           cp dist/*.interface.json dist/macos-x86_64.interface.json

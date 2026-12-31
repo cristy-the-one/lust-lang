@@ -22,6 +22,11 @@ if [ "$(uname -s)" = Darwin ]; then
   if command -v brew >/dev/null 2>&1; then
     _brew=$(brew --prefix)
     export PATH="$_brew/opt/coreutils/libexec/gnubin:$_brew/opt/findutils/libexec/gnubin:$_brew/opt/gnu-sed/libexec/gnubin:$_brew/bin:$PATH"
+    # Some macOS images have a rustc from Homebrew. The oracle is the one
+    # rustup chose, so that one comes first.
+    if _rustc=$(rustup which rustc 2>/dev/null); then
+      export PATH="$(dirname "$_rustc"):$PATH"
+    fi
   fi
   if [ -z "${LUST_BASH_REEXEC:-}" ] && [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
     _bash=$(command -v bash || true)
@@ -32,7 +37,7 @@ if [ "$(uname -s)" = Darwin ]; then
     echo "ci: macOS needs bash 4 or newer (brew install bash coreutils findutils gnu-sed)" >&2
     exit 1
   fi
-  unset _brew _bash
+  unset _brew _bash _rustc
   # The main thread's stack is this limit. The deep-chain cases fit in
   # Linux's 8 MiB and overflow the same default on arm64.
   ulimit -s 65532 || ulimit -s 32768 || true

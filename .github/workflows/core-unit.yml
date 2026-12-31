@@ -82,8 +82,13 @@ jobs:
     if: always()
     needs: [core-unit]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     steps:
+      - uses: actions/checkout@v4
+      # A Mac that GitHub never gave is not a failure; anything else is.
       - name: Require all three platforms
         env:
-          RESULT: ${{ needs.core-unit.result }}
-        run: test "$RESULT" = success
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci-jobs-passed.sh "core-unit (linux-x86_64)" "core-unit (windows-x86_64)" "core-unit (macos-arm64)"

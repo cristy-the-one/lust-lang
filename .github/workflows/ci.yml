@@ -181,15 +181,17 @@ jobs:
             dist/*.sha256
 
   # GitHub-hosted macOS is arm64 (macos-latest). x86_64 macOS has its own
-  # required job at the end of this file.
-  # A queued arm64 job that never gets a runner is cancelled after about
+  # required job below.
+  # A queued job that never gets a runner is cancelled after about
   # 15 minutes ("not acquired by Runner of type hosted"). That is runner
-  # capacity, not a build failure; re-run the job.
+  # capacity, not a build failure. The checks `next` requires, macos-arm64
+  # and macos-x86_64 at the end of this file, let that one case pass.
   # This job is part of every push and pull_request to next and main
   # that runs the gate (see the `scope` job).
   # Do not add `if: false`: that condition skipped the job on every PR
   # whose branch did not change this file.
-  macos-arm64:
+  macos-arm64-gate:
+    name: gate on macOS arm64
     needs: scope
     if: needs.scope.outputs.heavy != 'false'
     runs-on: macos-latest
@@ -254,7 +256,8 @@ jobs:
           if-no-files-found: ignore
 
   # Native Intel: same required gate as arm64; no cross compiler or Rosetta.
-  macos-x86_64:
+  macos-x86_64-gate:
+    name: gate on macOS x86_64
     needs: scope
     if: needs.scope.outputs.heavy != 'false'
     runs-on: macos-15-intel
@@ -317,3 +320,28 @@ jobs:
           name: ci-failures-macos-x86_64
           path: ci-failures.txt
           if-no-files-found: ignore
+
+  # The two checks `next` requires, under their old names. Each passes when
+  # its gate passed or was skipped, and when GitHub had no Mac for it
+  # (scripts/ci-jobs-passed.sh). A gate that ran and failed fails here.
+  macos-arm64:
+    if: always()
+    needs: [scope, macos-arm64-gate]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: The gate passed, or got no machine
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci-jobs-passed.sh scope "gate on macOS arm64"
+
+  macos-x86_64:
+    if: always()
+    needs: [scope, macos-x86_64-gate]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: The gate passed, or got no machine
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci-jobs-passed.sh scope "gate on macOS x86_64"

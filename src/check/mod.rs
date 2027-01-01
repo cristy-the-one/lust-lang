@@ -6527,7 +6527,12 @@ impl<'p> Ctx<'p> {
         t
     }
     fn kind(&self, t: Ty) -> TyKind {
-        self.tys.kind(self.resolve(t))
+        match self.tys.kind(self.resolve(t)) {
+            // An array's length can be a generic call's (`[T; N]`), bound since: every check
+            // reads the number, not the variable.
+            TyKind::Array(e, n) => TyKind::Array(e, self.resolve_const(n)),
+            k => k,
+        }
     }
     /// Fully resolves a type, interning new structural types as needed. Unbound integer
     /// variables become i32.
@@ -22511,8 +22516,14 @@ impl<'p> Ctx<'p> {
             Pat::Slice { prefix, middle, suffix } => {
                 let (elem, arr_len) = match self.kind(t) {
                     TyKind::Array(elem, c) => {
+                        let fixed = (prefix.len() + suffix.len()) as u128;
                         let n = match self.tys.const_kind(c) {
                             ConstKind::Int(n) => Some(n as u64),
+                            // A length nothing has fixed yet is the pattern's own, as in rustc.
+                            ConstKind::Infer(_) if middle.is_none() => {
+                                let own = self.tys.intern_const(ConstKind::Int(fixed));
+                                self.unify_const(c, own).then_some(fixed as u64)
+                            }
                             _ => None,
                         };
                         (elem, n)
